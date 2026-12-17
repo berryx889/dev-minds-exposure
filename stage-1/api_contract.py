@@ -65,6 +65,13 @@ def forbidden(message: str = "caller is not allowed to perform this operation") 
     return ContractError("forbidden", message, 403)
 
 
+def conflict(code: str, message: str) -> ContractError:
+    """Create a state conflict (all public 409 errors share this status)."""
+    if not isinstance(code, str) or not code:
+        raise ValueError("conflict code must be non-empty")
+    return ContractError(code, message, 409)
+
+
 def _fail(message: str) -> None:
     raise validation(message)
 
@@ -681,11 +688,11 @@ def summary_response(day: int, open_exposures: int, overdue: int, exploited_open
 
 __all__ = [
     "ContractError", "ContractHooks", "IdempotencyReplay", "Principal", "Request", "Route",
-    "advisory_response", "compare_versions", "deployment_response", "error_response",
+    "advisory_response", "compare_versions", "conflict", "deployment_response", "error_response",
     "exposure_response", "exposures_response", "parse_json_body", "parse_query",
     "parse_version", "plan_response", "release_response", "summary_response",
     "validate_authorization", "validate_id", "validate_idempotency_key", "validate_package",
-    "validate_criticality", "validate_day", "validate_likelihood", "validate_range", "validate_request",
+    "unauthenticated", "validate_criticality", "validate_day", "validate_likelihood", "validate_range", "validate_request",
     "validate_severity", "validate_slots", "validate_token", "validate_version", "validate_windows",
-    "version_in_range", "token_response",
+    "version_in_range", "token_response", "validation", "not_found", "forbidden",
 ]
