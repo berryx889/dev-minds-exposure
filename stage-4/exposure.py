@@ -777,21 +777,50 @@ def transition_exposures(current: Mapping[ExposureKey, Exposure | Mapping[str, A
         deployment_id: deployment_as_of(item, day) if _scan_records(item) else item
         for deployment_id, item in raw_deployments.items()
     }
+    package_cache = {deployment_id: _package_records(item) for deployment_id, item in deployment_map.items()}
     advisory_map = dict(advisories) if isinstance(advisories, Mapping) else {str(_field(item, "advisory_id")): item for item in advisories}
+    advisory_cache = {
+        advisory_id: (
+            advisory,
+            advisory_state_on_day(advisory, day),
+            _advisory_ecosystem(advisory),
+        )
+        for advisory_id, advisory in advisory_map.items()
+    }
+    active_cache = {
+        advisory_id: (
+            type(state.get("published_day", state.get("day", 0))) is int
+            and state.get("published_day", state.get("day", 0)) <= day
+            and (state.get("withdrawn_day") is None or day < state["withdrawn_day"])
+        )
+        for advisory_id, (_, state, _) in advisory_cache.items()
+    }
+    ranges_cache = {
+        advisory_id: _advisory_ranges(state, ecosystem)
+        for advisory_id, (_, state, ecosystem) in advisory_cache.items()
+    }
     values = current.values() if isinstance(current, Mapping) else current
     previous = {_exposure_from(item).key: _exposure_from(item) for item in values}
     open_exposures: dict[ExposureKey, Exposure] = {}
     closed: list[Exposure] = []
+    via_cache: dict[str, dict[PackageKey, tuple[str, ...]]] = {}
+
+    def via_for(deployment_id: str, deployment: Any, target: PackageKey) -> tuple[str, ...]:
+        if deployment_id not in via_cache:
+            via_cache[deployment_id] = _via_map(deployment, releases) if releases is not None else {}
+        return via_cache[deployment_id].get(target, ())
+
     for key, exposure in previous.items():
         deployment = deployment_map.get(exposure.deployment_id)
-        advisory = advisory_map.get(exposure.advisory_id)
-        state = advisory_state_on_day(advisory, day) if advisory is not None else None
-        package_item = _package_records(deployment).get((exposure.ecosystem, exposure.package)) if deployment is not None else None
-        exposed = package_item is not None and state is not None and advisory_is_active(advisory, day) and _advisory_ecosystem(advisory) == exposure.ecosystem and in_any_range(_package_version(package_item, exposure.ecosystem), _advisory_ranges(state), exposure.ecosystem)
+        cached_advisory = advisory_cache.get(exposure.advisory_id)
+        advisory = cached_advisory[0] if cached_advisory is not None else None
+        state = cached_advisory[1] if cached_advisory is not None else None
+        package_item = package_cache.get(exposure.deployment_id, {}).get((exposure.ecosystem, exposure.package)) if deployment is not None else None
+        exposed = package_item is not None and state is not None and active_cache.get(exposure.advisory_id, False) and cached_advisory[2] == exposure.ecosystem and in_any_range(_package_version(package_item, exposure.ecosystem), ranges_cache[exposure.advisory_id], exposure.ecosystem)
         if exposed:
             via = exposure.via
             if releases is not None:
-                via = tuple(exposure_via(exposure, deployment, releases))
+                via = via_for(exposure.deployment_id, deployment, (exposure.ecosystem, exposure.package))
             version = _package_version(package_item, exposure.ecosystem)
             history = exposure.history
             if version != exposure.version or via != exposure.via:
@@ -800,20 +829,19 @@ def transition_exposures(current: Mapping[ExposureKey, Exposure | Mapping[str, A
         else:
             closed.append(replace(exposure, closed_day=day))
     for deployment_id, deployment in deployment_map.items():
-        packages = _package_records(deployment)
+        packages = package_cache[deployment_id]
         for advisory_id, advisory in advisory_map.items():
-            eco = _advisory_ecosystem(advisory)
+            _, state, eco = advisory_cache[advisory_id]
             package = _field(advisory, "package")
             item = packages.get((eco, package))
             key = (str(deployment_id), str(advisory_id))
             if key in open_exposures or item is None:
                 continue
-            if not advisory_is_active(advisory, day):
+            if not active_cache[advisory_id]:
                 continue
             version = _package_version(item, eco)
-            state = advisory_state_on_day(advisory, day)
-            if in_any_range(version, _advisory_ranges(state, eco), eco):
-                via = () if releases is None else tuple(exposure_via(Exposure(str(deployment_id), str(advisory_id), str(package), version, day, 0, ecosystem=eco), deployment, releases))
+            if in_any_range(version, ranges_cache[advisory_id], eco):
+                via = () if releases is None else via_for(str(deployment_id), deployment, (eco, package))
                 open_exposures[key] = Exposure(str(deployment_id), str(advisory_id), str(package), version, day, fix_by_for(_field(state, "severity", 0), day), ecosystem=eco, via=via, accepted_until=accepted_until_for(state, str(deployment_id), str(advisory_id), day), history=({"day": day, "version": version, "via": list(via)},))
     return ExposureTransition(open_exposures, tuple(sorted(closed, key=lambda x: x.key)))
 
@@ -897,9 +925,10 @@ def replay_exposures(deployments: Mapping[str, Any] | Iterable[Any], advisories:
             value = _field(item, "day")
             if type(value) is int and 0 <= value <= as_of:
                 days.add(value)
+    release_table = _release_table(releases)
     current: dict[ExposureKey, Exposure] = {}
     for day in sorted(days):
-        transition = transition_exposures(current, deployment_map, advisory_map, day, releases)
+        transition = transition_exposures(current, deployment_map, advisory_map, day, release_table)
         current = transition.open_exposures
     return tuple(sorted(current.values(), key=lambda item: item.key))
 
@@ -951,6 +980,13 @@ def _yanked_for(yanked: Any, eco: str, package: str, version: str, parsed: Any) 
 
 
 def _release_table(releases: Mapping[Any, Any] | Iterable[Any], yanked: Any = None) -> dict[PackageKey, tuple[ReleaseCandidate, ...]]:
+    if isinstance(releases, Mapping) and all(
+        isinstance(key, tuple) and len(key) == 2 and
+        isinstance(values, (tuple, list)) and
+        all(isinstance(item, ReleaseCandidate) for item in values)
+        for key, values in releases.items()
+    ):
+        return {key: tuple(values) for key, values in releases.items()}
     source: list[tuple[str, str, Any]] = []
     if isinstance(releases, Mapping):
         for key, values in releases.items():
@@ -1039,6 +1075,26 @@ def _top_level_package_keys(deployment: Any, releases: Mapping[Any, Any] | Itera
     return tuple(sorted((key for key in installed if key not in required), key=lambda key: (key[0], key[1])))
 
 
+def _via_map(deployment: Any, releases: Mapping[Any, Any] | Iterable[Any]) -> dict[PackageKey, tuple[str, ...]]:
+    """Compute all installed-target via paths from one dependency graph."""
+    installed = _package_records(deployment)
+    graph = dependency_graph(deployment, releases)
+    required = {dependency for dependencies in graph.values() for dependency in dependencies}
+    roots = tuple(sorted((key for key in installed if key not in required), key=lambda key: (key[0], key[1])))
+    reached: dict[PackageKey, list[str]] = {}
+    for root in roots:
+        stack = [root]
+        seen: set[PackageKey] = set()
+        while stack:
+            key = stack.pop()
+            if key in seen:
+                continue
+            seen.add(key)
+            reached.setdefault(key, []).append(root[1])
+            stack.extend(graph.get(key, ()))
+    return {key: tuple(dict.fromkeys(names)) for key, names in reached.items()}
+
+
 def top_level_packages(deployment: Any, releases: Mapping[Any, Any] | Iterable[Any]) -> tuple[str, ...]:
     return tuple(sorted({package for _, package in _top_level_package_keys(deployment, releases)}))
 
@@ -1053,30 +1109,8 @@ def exposure_via(exposure: Exposure | Mapping[str, Any], deployment: Any, releas
             effective["packages"] = list(_resulting_packages(deployment, upgrades).values())
     else:
         effective = deployment
-    graph = dependency_graph(effective, releases)
     target = (item.ecosystem, item.package)
-    roots = _top_level_package_keys(effective, releases)
-    installed = _package_records(effective)
-    result: list[str] = []
-    for root in roots:
-        starts = [root] if root in installed else []
-        seen: set[PackageKey] = set()
-        stack = list(starts)
-        reaches = False
-        while stack:
-            key = stack.pop()
-            if key in seen:
-                continue
-            seen.add(key)
-            if key == target:
-                reaches = True
-                break
-            stack.extend(graph.get(key, ()))
-        if reaches:
-            package = root[1]
-            if package not in result:
-                result.append(package)
-    return tuple(result)
+    return _via_map(effective, releases).get(target, ())
 
 
 def via_for_exposure(exposure: Exposure | Mapping[str, Any], deployment: Any, releases: Mapping[Any, Any] | Iterable[Any], upgrades: Iterable[PlanUpgrade] = ()) -> tuple[str, ...]:
