@@ -1032,11 +1032,15 @@ def requirements_hold_for(deployment: Any, releases: Mapping[Any, Any] | Iterabl
     return requirements_hold(deployment, releases, upgrades)
 
 
-def top_level_packages(deployment: Any, releases: Mapping[Any, Any] | Iterable[Any]) -> tuple[str, ...]:
+def _top_level_package_keys(deployment: Any, releases: Mapping[Any, Any] | Iterable[Any]) -> tuple[PackageKey, ...]:
     installed = _package_records(deployment)
     graph = dependency_graph(deployment, releases)
     required: set[PackageKey] = {dependency for dependencies in graph.values() for dependency in dependencies}
-    return tuple(sorted({package for eco, package in installed if (eco, package) not in required}))
+    return tuple(sorted((key for key in installed if key not in required), key=lambda key: (key[0], key[1])))
+
+
+def top_level_packages(deployment: Any, releases: Mapping[Any, Any] | Iterable[Any]) -> tuple[str, ...]:
+    return tuple(sorted({package for _, package in _top_level_package_keys(deployment, releases)}))
 
 
 def exposure_via(exposure: Exposure | Mapping[str, Any], deployment: Any, releases: Mapping[Any, Any] | Iterable[Any], upgrades: Iterable[PlanUpgrade] = ()) -> tuple[str, ...]:
@@ -1051,11 +1055,11 @@ def exposure_via(exposure: Exposure | Mapping[str, Any], deployment: Any, releas
         effective = deployment
     graph = dependency_graph(effective, releases)
     target = (item.ecosystem, item.package)
-    roots = top_level_packages(effective, releases)
+    roots = _top_level_package_keys(effective, releases)
     installed = _package_records(effective)
     result: list[str] = []
     for root in roots:
-        starts = [key for key in installed if key[1] == root]
+        starts = [root] if root in installed else []
         seen: set[PackageKey] = set()
         stack = list(starts)
         reaches = False
@@ -1069,7 +1073,9 @@ def exposure_via(exposure: Exposure | Mapping[str, Any], deployment: Any, releas
                 break
             stack.extend(graph.get(key, ()))
         if reaches:
-            result.append(root)
+            package = root[1]
+            if package not in result:
+                result.append(package)
     return tuple(result)
 
 
