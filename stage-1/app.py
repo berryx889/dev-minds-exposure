@@ -13,14 +13,16 @@ from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import urlsplit
 
 try:
     from api_contract import parse_json_body as contract_parse_json_body
+    from api_contract import parse_query as contract_parse_query
     from exposure import build_plan as contract_build_plan
     from exposure import transition_exposures as contract_transition_exposures
 except ImportError:  # pragma: no cover - allows running app.py from its own directory
     from stage_1.api_contract import parse_json_body as contract_parse_json_body  # type: ignore
+    from stage_1.api_contract import parse_query as contract_parse_query  # type: ignore
     from stage_1.exposure import build_plan as contract_build_plan  # type: ignore
     from stage_1.exposure import transition_exposures as contract_transition_exposures  # type: ignore
 
@@ -692,7 +694,7 @@ class ExposureService:
         self.check_day(day)
         return self.plan_action(day, slots)
 
-    def handle_get(self, path: str, query: dict[str, list[str]], token: str | None) -> tuple[int, Any]:
+    def handle_get(self, path: str, query: dict[str, Any], token: str | None) -> tuple[int, Any]:
         if path == "/health":
             return 200, {"status": "ok"}
         if path == "/_test/export":
@@ -707,17 +709,17 @@ class ExposureService:
                          "risk": sum(self.risk_weight(e, day) for e in exposures)}
         if path == "/exposures":
             role, team_id, _ = self.authorize(token, {"team", "ops"})
-            dep_filter = query.get("deployment_id", [None])[0]
+            dep_filter = query.get("deployment_id")
             if dep_filter is not None:
                 dep_filter = valid_id(dep_filter)
                 self.check_route_deployment(dep_filter, role, team_id)
             try:
-                limit = int(query.get("limit", ["100"])[0])
+                limit = int(query.get("limit", "100"))
             except Exception:
                 fail(422, "validation_failed", "invalid limit")
             if not 1 <= limit <= 500:
                 fail(422, "validation_failed", "invalid limit")
-            after = query.get("after", [None])[0]
+            after = query.get("after")
             if after is not None:
                 parts = after.split("/")
                 if len(parts) != 2 or not ID_RE.fullmatch(parts[0]) or not ID_RE.fullmatch(parts[1]):
@@ -778,7 +780,11 @@ class Handler(BaseHTTPRequestHandler):
                 token = ""
         length = int(headers.get("content-length", "0"))
         raw = self.rfile.read(length) if length else b""
-        return split.path, parse_qs(split.query, keep_blank_values=True), headers, raw, token
+        try:
+            query = contract_parse_query(split.query)
+        except Exception:
+            fail(422, "validation_failed", "invalid query string")
+        return split.path, query, headers, raw, token
 
     def do_GET(self) -> None:
         try:
