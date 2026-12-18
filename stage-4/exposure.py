@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from collections.abc import Iterable, Mapping, Sequence
+from copy import deepcopy
 from dataclasses import dataclass, replace
 from functools import cmp_to_key
 import re
@@ -920,7 +921,7 @@ def replay_exposures(deployments: Mapping[str, Any] | Iterable[Any], advisories:
             cached = _REPLAY_CACHE.get(cache_key)
             if cached is not None:
                 _REPLAY_CACHE.move_to_end(cache_key)
-                return tuple(replace(item, history=tuple(dict(entry) for entry in item.history)) for item in cached)
+                return tuple(replace(item, history=tuple(deepcopy(entry) for entry in item.history)) for item in cached)
     days: set[int] = {0}
     if event_day_values is not None:
         days.update(value for value in event_day_values if type(value) is int and 0 <= value <= as_of)
@@ -953,7 +954,7 @@ def replay_exposures(deployments: Mapping[str, Any] | Iterable[Any], advisories:
             _REPLAY_CACHE.move_to_end(cache_key)
             while len(_REPLAY_CACHE) > _REPLAY_CACHE_LIMIT:
                 _REPLAY_CACHE.popitem(last=False)
-    return tuple(replace(item, history=tuple(dict(entry) for entry in item.history)) for item in result)
+    return tuple(replace(item, history=tuple(deepcopy(entry) for entry in item.history)) for item in result)
 
 
 def _exposure_items(exposures: Mapping[Any, Any] | Iterable[Any]) -> list[Exposure]:
