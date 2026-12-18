@@ -445,12 +445,31 @@ def _validate_body(kind: str, body: Any) -> Any:
             all_tokens.add(token)
         return value
     if kind == "tokens":
-        _exact_fields(value, {"team_id", "token", "role", "day"})
-        _required(value, {"team_id", "token", "role", "day"})
-        validate_id(value["team_id"], field="team_id")
+        # Feed and scanner are global callers. Only a team token is scoped to
+        # team_id. The canonical selector is role=feed|scanner|team; presence
+        # aliases are accepted for the integration adapter.
+        _exact_fields(value, {"team_id", "token", "role", "feed", "scanner", "day"})
+        _required(value, {"token", "day"})
+        selectors: list[str] = []
+        if "role" in value:
+            role = value["role"]
+            if not isinstance(role, str) or role not in {"feed", "scanner", "team"}:
+                _fail("role must be feed, scanner, or team")
+            selectors.append(role)
+        if "feed" in value:
+            selectors.append("feed")
+        if "scanner" in value:
+            selectors.append("scanner")
+        if len(selectors) != 1:
+            _fail("request must name exactly one token target")
+        target = selectors[0]
         validate_token(value["token"])
-        if value["role"] not in {"feed", "scanner", "team"}:
-            _fail("role must be feed, scanner, or team")
+        if target == "team":
+            if "team_id" not in value:
+                _fail("team token requires team_id")
+            validate_id(value["team_id"], field="team_id")
+        elif "team_id" in value:
+            _fail("team_id is only valid for team tokens")
         validate_day(value["day"])
         return value
     if kind == "release":
@@ -596,9 +615,11 @@ def release_response(package: str, version: str, day: int) -> dict[str, Any]:
     return {"release": {"package": validate_package(package), "version": validate_version(version), "day": validate_day(day)}}
 
 
-def token_response(team_id: str, day: int) -> dict[str, Any]:
+def token_response(team_id: str | None, day: int) -> dict[str, Any]:
     """Build the intentionally non-secret token rotation response."""
-    return {"token": {"team_id": validate_id(team_id, field="team_id"), "day": validate_day(day)}}
+    if team_id is not None:
+        validate_id(team_id, field="team_id")
+    return {"token": {"team_id": team_id, "day": validate_day(day)}}
 
 
 def advisory_response(advisory: Mapping[str, Any]) -> dict[str, Any]:
