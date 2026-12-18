@@ -1162,6 +1162,41 @@ class PlanUpgrade:
         return {"deployment_id": self.deployment_id, "ecosystem": self.ecosystem, "package": self.package, "version": self.version}
 
 
+def _changed_requirements_hold(deployment: Any, upgrades: Iterable[PlanUpgrade], releases: Mapping[Any, Any] | Iterable[Any]) -> bool:
+    """Check only requirements touched by a simultaneous upgrade set.
+
+    Stage 3 constrains requirements of upgraded packages and requirements on an
+    upgraded package.  A deployment can already contain an unrelated broken
+    requirement (for example after a late scan); that must not prevent a safe
+    upgrade of another package from being planned.
+    """
+    upgrades = tuple(upgrades)
+    changed = {(normalize_ecosystem(item.ecosystem), item.package) for item in upgrades}
+    if not changed:
+        return True
+    if isinstance(releases, Mapping) and all(
+        isinstance(key, tuple) and len(key) == 2 and
+        all(hasattr(candidate, "parsed") and hasattr(candidate, "requires") for candidate in (values or ()))
+        for key, values in releases.items()
+    ):
+        table = releases
+    else:
+        table = _release_table(releases)
+    installed = _resulting_packages(deployment, upgrades)
+    for key, item in installed.items():
+        candidate = _release_for(item, table)
+        if candidate is None:
+            continue
+        for requirement in candidate.requires:
+            dependency_key = (requirement.ecosystem, requirement.package)
+            if key not in changed and dependency_key not in changed:
+                continue
+            dependency = installed.get(dependency_key)
+            if dependency is None or not requirement.range.contains(_field(dependency, "version")):
+                return False
+    return True
+
+
 def upgrade_set_allowed(deployment: Any, upgrades: Iterable[PlanUpgrade], releases: Mapping[Any, Any] | Iterable[Any]) -> bool:
     """Validate one simultaneous set under the Stage 3 dependency rule."""
     upgrades = tuple(upgrades)
@@ -1175,7 +1210,7 @@ def upgrade_set_allowed(deployment: Any, upgrades: Iterable[PlanUpgrade], releas
         current = _package_version(installed[key], key[0])
         if compare_versions(upgrade.version, current, key[0]) <= 0:
             return False
-    return requirements_hold(deployment, releases, upgrades)
+    return _changed_requirements_hold(deployment, upgrades, releases)
 
 
 def _release_candidates_for(key: PackageKey, current: str, table: Mapping[PackageKey, tuple[ReleaseCandidate, ...]], predicate: Any = None) -> Iterable[ReleaseCandidate]:
@@ -1245,15 +1280,8 @@ def _dependency_closure(deployment: Any, initial: Iterable[PlanUpgrade], table: 
         if not changed:
             break
     output = tuple(sorted(result.values(), key=lambda u: (u.deployment_id, u.ecosystem, u.package, u.version)))
-    effective = _resulting_packages(deployment, output)
-    for item in effective.values():
-        release = _release_for(item, table)
-        if release is None:
-            continue
-        for requirement in release.requires:
-            dependency = effective.get((requirement.ecosystem, requirement.package))
-            if dependency is None or not requirement.range.contains(_field(dependency, "version")):
-                return None
+    if not _changed_requirements_hold(deployment, output, table):
+        return None
     return output
 
 
@@ -1316,42 +1344,59 @@ def build_plan(slots: int, exposures: Mapping[Any, Any] | Iterable[Any], deploym
 
     def try_add(candidate: PlanUpgrade, sets: Iterable[tuple[PlanUpgrade, ...]]) -> bool:
         for complete in sets:
-            additions = [upgrade for upgrade in complete if (upgrade.deployment_id, upgrade.ecosystem, upgrade.package) not in used_pairs]
-            if not additions:
+            proposed = list(selected)
+            changed = False
+            valid = True
+            for upgrade in complete:
+                key = (upgrade.deployment_id, upgrade.ecosystem, upgrade.package)
+                previous_index = next((index for index, item in enumerate(proposed)
+                                       if (item.deployment_id, item.ecosystem, item.package) == key), None)
+                if previous_index is None:
+                    proposed.append(upgrade)
+                    changed = True
+                    continue
+                previous = proposed[previous_index]
+                if compare_versions(upgrade.version, previous.version, upgrade.ecosystem) < 0:
+                    valid = False
+                    break
+                if upgrade.version != previous.version:
+                    proposed[previous_index] = upgrade
+                    changed = True
+            if not valid or not changed:
                 continue
-            if any((upgrade.deployment_id, upgrade.ecosystem, upgrade.package) in used_pairs for upgrade in additions):
+            slot_keys = {upgrade_slot_key(upgrade) for upgrade in proposed}
+            if len(slot_keys) > slots:
                 continue
-            slot_keys = {upgrade_slot_key(upgrade) for upgrade in additions}
-            additional_slots = len(slot_keys - used_slots)
-            if len(used_slots) + additional_slots > slots:
-                continue
-            used_pairs.update((upgrade.deployment_id, upgrade.ecosystem, upgrade.package) for upgrade in additions)
+            selected[:] = proposed
+            used_pairs.clear()
+            used_pairs.update((upgrade.deployment_id, upgrade.ecosystem, upgrade.package) for upgrade in selected)
+            used_slots.clear()
             used_slots.update(slot_keys)
-            selected.extend(additions)
             return True
         return False
 
-    # A single ranked walk is equivalent to repeated walks once a package pair
-    # is selected: that pair cannot be upgraded again, while any dependency
-    # additions are already included in the simultaneous set.  This keeps the
-    # normal 300-deployment/600-advisory workload linear.
-    added_any = False
-    for candidate in ranked:
-        pair = (candidate.deployment_id, candidate.ecosystem, candidate.package)
-        if pair in used_pairs:
+    # Walk again after every addition.  A dependency-safe set can become
+    # available only after an earlier deployment's upgrades are selected, and
+    # Stage 4 requires the fewer-than-slots fallback to be reconsidered after
+    # each such walk rather than only when the initial pass added nothing.
+    while True:
+        added_this_round = False
+        for candidate in ranked:
+            exposure = exposure_map.get((candidate.deployment_id, candidate.advisory_id))
+            advisory = advisories.get(candidate.advisory_id)
+            deployment = deployments.get(candidate.deployment_id)
+            if exposure is None or advisory is None or deployment is None:
+                continue
+            existing = [upgrade for upgrade in selected if upgrade.deployment_id == candidate.deployment_id]
+            sets = allowed_upgrade_sets_for_exposure(exposure, deployment, advisory, releases, existing, yanked=yanked)
+            if try_add(candidate, sets):
+                added_this_round = True
+                break
+        if added_this_round:
             continue
-        exposure = exposure_map.get((candidate.deployment_id, candidate.advisory_id))
-        advisory = advisories.get(candidate.advisory_id)
-        deployment = deployments.get(candidate.deployment_id)
-        if exposure is None or advisory is None or deployment is None:
-            continue
-        existing = [upgrade for upgrade in selected if upgrade.deployment_id == candidate.deployment_id]
-        sets = allowed_upgrade_sets_for_exposure(exposure, deployment, advisory, releases, existing, yanked=yanked)
-        if try_add(candidate, sets):
-            added_any = True
-    if not added_any:
-        # If no ranked exposure accepted its oldest target, use the first
-        # exposure whose smallest allowed simultaneous set fits the slots.
+
+        # If the ranked walk cannot add anything, use the first exposure whose
+        # allowed same-deployment set closes it, preferring fewer upgrades.
         fallback: tuple[int, int, PlanUpgrade, tuple[PlanUpgrade, ...]] | None = None
         for candidate in ranked:
             exposure = exposure_map.get((candidate.deployment_id, candidate.advisory_id))
@@ -1370,8 +1415,8 @@ def build_plan(slots: int, exposures: Mapping[Any, Any] | Iterable[Any], deploym
                 option = (len(additions), len(selected), candidate, complete)
                 if fallback is None or option[:2] < fallback[:2]:
                     fallback = option
-        if fallback is not None:
-            try_add(fallback[2], (fallback[3],))
+        if fallback is None or not try_add(fallback[2], (fallback[3],)):
+            break
     return tuple(selected)
 
 
