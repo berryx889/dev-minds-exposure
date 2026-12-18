@@ -354,14 +354,24 @@ class ExposureService:
         # refusal must itself be persisted for an idempotent retry. Contract
         # validation still performs all syntax, auth, permission, path, semantic,
         # query, and key checks before that state-dependent step.
-        return contract.validate_request(
-            method, path, headers, body=raw_body if method == "POST" else None,
-            query=query, hooks=contract.ContractHooks(
-                token_lookup=token_lookup,
-                path_id_exists=path_id_exists,
-                repeated_request=repeated_request,
+        try:
+            return contract.validate_request(
+                method, path, headers, body=raw_body if method == "POST" else None,
+                query=query, hooks=contract.ContractHooks(
+                    token_lookup=token_lookup,
+                    path_id_exists=path_id_exists,
+                    repeated_request=repeated_request,
+                )
             )
-        )
+        except contract.ContractError as exc:
+            # The pure contract module has no caller/state context while
+            # matching an unknown route. Apply the public ordering here:
+            # authenticate first, then report an authorized unknown route as
+            # not_found without inspecting its body.
+            if exc.code == "validation_failed" and exc.message == "unknown route or method":
+                contract.validate_authorization(headers, token_lookup)
+                raise contract.not_found("route not found")
+            raise
 
     def check_route_deployment(self, deployment_id: str, role: str, team_id: str | None) -> dict[str, Any]:
         dep = self.store.state["deployments"].get(deployment_id)
