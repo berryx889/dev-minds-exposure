@@ -398,6 +398,173 @@ def _advisory_ranges(advisory: Any, ecosystem: str | None = None) -> tuple[Versi
     return tuple(parse_range(item, eco) for item in (_field(advisory, "ranges", ()) or ()))
 
 
+def _revision_records(advisory: Any) -> tuple[Mapping[str, Any], ...]:
+    """Return amendment records in stable day/order order.
+
+    Integrations may call the field ``amendments`` or ``advisory_history``;
+    accepting both keeps exported state formats independent of this module.
+    Lists are already acceptance ordered, so the original index breaks ties.
+    """
+    source = _field(advisory, "amendments", _field(advisory, "advisory_history", ())) or ()
+    if isinstance(source, Mapping):
+        source = tuple({"day": day, **value} for day, value in source.items() if isinstance(value, Mapping))
+    records = [(index, item) for index, item in enumerate(source) if isinstance(item, Mapping) and type(item.get("day")) is int]
+    return tuple(item for _, item in sorted(records, key=lambda pair: (pair[1]["day"], pair[0])))
+
+
+def advisory_state_on_day(advisory: Any, day: int) -> dict[str, Any]:
+    """Resolve publication/amendment fields at the requested day."""
+    if type(day) is not int or day < 0:
+        raise ValueError("invalid day")
+    state = dict(advisory) if isinstance(advisory, Mapping) else {
+        name: getattr(advisory, name) for name in ("advisory_id", "ecosystem", "package", "ranges", "severity", "published_day", "likelihood", "exploited_day") if hasattr(advisory, name)
+    }
+    if "initial_ranges" in state:
+        state["ranges"] = state["initial_ranges"]
+    if "initial_severity" in state:
+        state["severity"] = state["initial_severity"]
+    published = _field(state, "published_day", _field(state, "day", 0))
+    state["published_day"] = published
+    for revision in _revision_records(advisory):
+        if revision["day"] > day:
+            break
+        if "ranges" in revision:
+            state["ranges"] = revision["ranges"]
+        if "severity" in revision:
+            state["severity"] = revision["severity"]
+        state["amended_day"] = revision["day"]
+    withdrawn = _field(state, "withdrawn_day")
+    if withdrawn is None:
+        withdrawals = _field(advisory, "withdrawals", ()) or ()
+        if isinstance(withdrawals, Mapping):
+            withdrawals = tuple(withdrawals.values())
+        for event in withdrawals:
+            event_day = _field(event, "day", event if type(event) is int else None)
+            if type(event_day) is int and event_day <= day:
+                withdrawn = event_day
+                break
+    state["withdrawn_day"] = withdrawn
+    return state
+
+
+def advisory_is_active(advisory: Any, day: int) -> bool:
+    state = advisory_state_on_day(advisory, day)
+    published = _field(state, "published_day", _field(state, "day", 0))
+    withdrawn = _field(state, "withdrawn_day")
+    return type(published) is int and published <= day and (withdrawn is None or day < withdrawn)
+
+
+def exploited_day_on_day(advisory: Any, day: int) -> int | None:
+    """Resolve an exploit flag known by the requested day."""
+    events = _field(advisory, "exploit_events", _field(advisory, "exploited_history", ())) or ()
+    selected: int | None = None
+    for event in events:
+        event_day = _field(event, "day", None)
+        if type(event_day) is int and event_day <= day:
+            value = _field(event, "since", event_day)
+            if type(value) is int:
+                selected = value
+    if selected is None:
+        value = _field(advisory, "exploited_day")
+        if type(value) is int and value <= day:
+            selected = value
+    return selected
+
+
+def apply_advisory_amendment(advisory: Mapping[str, Any], day: int, *, ranges: Sequence[Mapping[str, Any]] | None = None, severity: int | None = None) -> dict[str, Any]:
+    """Return an advisory with one validated amendment appended."""
+    if type(day) is not int or day < 0 or ranges is None and severity is None:
+        raise ValueError("amendment needs a day and ranges or severity")
+    if _field(advisory, "withdrawn_day") is not None:
+        raise ValueError("advisory is withdrawn")
+    result = dict(advisory)
+    eco = _advisory_ecosystem(advisory)
+    result.setdefault("initial_ranges", result.get("ranges", ()))
+    result.setdefault("initial_severity", result.get("severity"))
+    if ranges is not None:
+        if not isinstance(ranges, Sequence) or isinstance(ranges, (str, bytes)) or not 1 <= len(ranges) <= 10:
+            raise ValueError("invalid ranges")
+        if any(not isinstance(item, Mapping) or set(item) != {"introduced", "fixed"} for item in ranges):
+            raise ValueError("invalid range")
+        result["ranges"] = [{"introduced": item.get("introduced"), "fixed": item.get("fixed")} for item in ranges]
+        _advisory_ranges(result, eco)
+    if severity is not None:
+        if type(severity) is not int or not 0 <= severity <= 100:
+            raise ValueError("invalid severity")
+        result["severity"] = severity
+    revisions = list(_revision_records(advisory))
+    record: dict[str, Any] = {"day": day}
+    if ranges is not None:
+        record["ranges"] = result["ranges"]
+    if severity is not None:
+        record["severity"] = severity
+    revisions.append(record)
+    result["amendments"] = revisions
+    result["amended_day"] = day
+    return result
+
+
+def apply_advisory_withdrawal(advisory: Mapping[str, Any], day: int) -> dict[str, Any]:
+    if type(day) is not int or day < 0:
+        raise ValueError("invalid withdrawal day")
+    if _field(advisory, "withdrawn_day") is not None:
+        raise ValueError("advisory is withdrawn")
+    result = dict(advisory)
+    result["withdrawn_day"] = day
+    result["withdrawals"] = list(_field(advisory, "withdrawals", ()) or ()) + [{"day": day}]
+    return result
+
+
+def apply_exploit_flag(advisory: Mapping[str, Any], day: int, since: int | None = None) -> dict[str, Any]:
+    if type(day) is not int or day < 0 or since is not None and (type(since) is not int or since < 0 or since > day):
+        raise ValueError("invalid exploit flag")
+    if _field(advisory, "withdrawn_day") is not None:
+        raise ValueError("advisory is withdrawn")
+    published = _field(advisory, "published_day", _field(advisory, "day", 0))
+    chosen = day if since is None else since
+    if type(published) is int and chosen < published:
+        raise ValueError("exploit predates publication")
+    result = dict(advisory)
+    result["exploited_day"] = chosen
+    result["exploit_events"] = list(_field(advisory, "exploit_events", ()) or ()) + [{"day": day, "since": chosen}]
+    return result
+
+
+def accepted_until_for(advisory: Any, deployment_id: str, advisory_id: str, day: int, acceptances: Any = None) -> int | None:
+    """Return the highest acceptance end covering a deployment/advisory/day."""
+    source = acceptances if acceptances is not None else _field(advisory, "acceptances", ())
+    if isinstance(source, Mapping):
+        source = source.values()
+    best: int | None = None
+    for item in source or ():
+        if _field(item, "deployment_id") != deployment_id or _field(item, "advisory_id") != advisory_id:
+            continue
+        start = _field(item, "from", _field(item, "day"))
+        until = _field(item, "until")
+        if type(start) is int and type(until) is int and start <= day <= until:
+            best = until if best is None else max(best, until)
+    return best
+
+
+def exposure_accepted(exposure: Exposure | Mapping[str, Any], advisory: Any, day: int, acceptances: Any = None) -> bool:
+    item = _exposure_from(exposure)
+    return accepted_until_for(advisory, item.deployment_id, item.advisory_id, day, acceptances) is not None or item.accepted_until is not None and day <= item.accepted_until
+
+
+def acceptance_record(deployment_id: str, advisory_id: str, day: int, until: int) -> dict[str, Any]:
+    if not isinstance(deployment_id, str) or not deployment_id or not isinstance(advisory_id, str) or not advisory_id:
+        raise ValueError("invalid acceptance ids")
+    if type(day) is not int or day < 0 or type(until) is not int or until < day:
+        raise ValueError("invalid acceptance days")
+    return {"deployment_id": deployment_id, "advisory_id": advisory_id, "from": day, "until": until}
+
+
+def append_acceptance(acceptances: Any, deployment_id: str, advisory_id: str, day: int, until: int) -> tuple[dict[str, Any], ...]:
+    record = acceptance_record(deployment_id, advisory_id, day, until)
+    source = list(acceptances.values()) if isinstance(acceptances, Mapping) else list(acceptances or ())
+    return tuple(source) + (record,)
+
+
 def _change_records(deployment: Any) -> list[Mapping[str, Any]]:
     changes = _field(deployment, "changes", ()) or ()
     if isinstance(changes, Mapping):
@@ -474,6 +641,47 @@ def deployment_packages_as_of(deployment: Any, as_of: int) -> tuple[tuple[dict[s
     return packages, selected["day"]
 
 
+def deployment_last_scan_day(deployment: Any) -> int | None:
+    """Highest scan day, independent of which scan is selected for a read."""
+    days = [scan.get("day") for scan in _scan_records(deployment) if type(scan.get("day")) is int]
+    value = _field(deployment, "last_scan_day")
+    if type(value) is int:
+        days.append(value)
+    return max(days) if days else None
+
+
+def record_scan(deployment: Mapping[str, Any], day: int, packages: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Append a scan and update the current runtime only when it is newest."""
+    if type(day) is not int or day < 0:
+        raise ValueError("invalid scan day")
+    result = dict(deployment)
+    scans = [dict(item) for item in _scan_records(deployment)]
+    scan = {"day": day, "packages": [dict(item) for item in packages]}
+    scans.append(scan)
+    scans.sort(key=lambda item: item["day"])
+    result["scans"] = scans
+    newest = deployment_last_scan_day(deployment)
+    if newest is None or day >= newest:
+        result["packages"] = scan["packages"]
+        result["last_scan_day"] = day
+    else:
+        result["last_scan_day"] = newest
+    return result
+
+
+def known_event_prefix(events: Sequence[Any], known: int) -> tuple[Any, ...]:
+    """Return requests accepted before the first request whose day exceeds known."""
+    if type(known) is not int or known < 0:
+        raise ValueError("invalid known day")
+    result: list[Any] = []
+    for event in events:
+        day = _field(event, "day")
+        if type(day) is int and day > known:
+            break
+        result.append(event)
+    return tuple(result)
+
+
 def deployment_as_of(deployment: Any, as_of: int) -> dict[str, Any]:
     if type(as_of) is not int or as_of < 0:
         raise ValueError("invalid as_of")
@@ -518,14 +726,32 @@ class Exposure:
     closed_day: int | None = None
     ecosystem: str = "plain"
     via: tuple[str, ...] = ()
+    accepted_until: int | None = None
+    history: tuple[Mapping[str, Any], ...] = ()
 
     @property
     def key(self) -> ExposureKey:
         return self.deployment_id, self.advisory_id
 
-    def as_dict(self, *, day: int, advisory: Any) -> dict[str, Any]:
-        exploited_day = _field(advisory, "exploited_day")
-        return {"deployment_id": self.deployment_id, "advisory_id": self.advisory_id, "ecosystem": self.ecosystem, "package": self.package, "version": self.version, "via": list(self.via), "opened_day": self.opened_day, "fix_by": self.fix_by, "exploited": exploited_day is not None and exploited_day <= day, "overdue": day > self.fix_by}
+    def as_dict(self, *, day: int, advisory: Any, acceptances: Any = None) -> dict[str, Any]:
+        state = advisory_state_on_day(advisory, day)
+        exploited_day = exploited_day_on_day(advisory, day)
+        fix_by = fix_by_for(_field(state, "severity", 0), self.opened_day)
+        accepted_until = accepted_until_for(advisory, self.deployment_id, self.advisory_id, day, acceptances)
+        if accepted_until is None and self.accepted_until is not None and day <= self.accepted_until:
+            accepted_until = self.accepted_until
+        version, via = self.version, self.via
+        for entry in self.history:
+            if type(entry.get("day")) is int and entry["day"] <= day:
+                version = entry.get("version", version)
+                via = tuple(entry.get("via", via))
+        return {"deployment_id": self.deployment_id, "advisory_id": self.advisory_id,
+                "ecosystem": self.ecosystem, "package": self.package,
+                "version": version, "via": list(via),
+                "opened_day": self.opened_day, "fix_by": fix_by,
+                "accepted_until": accepted_until,
+                "exploited": exploited_day is not None and exploited_day <= day,
+                "overdue": accepted_until is None and day > fix_by}
 
 
 class ExposureTransition(NamedTuple):
@@ -539,13 +765,18 @@ def _exposure_from(value: Exposure | Mapping[str, Any]) -> Exposure:
     required = ("deployment_id", "advisory_id", "package", "version", "opened_day", "fix_by")
     if any(name not in value for name in required):
         raise ValueError("invalid exposure")
-    return Exposure(str(value["deployment_id"]), str(value["advisory_id"]), str(value["package"]), value["version"], value["opened_day"], value["fix_by"], value.get("closed_day"), normalize_ecosystem(value.get("ecosystem", "plain")), tuple(value.get("via", ())))
+    history = tuple(item for item in (value.get("history", ()) or ()) if isinstance(item, Mapping))
+    return Exposure(str(value["deployment_id"]), str(value["advisory_id"]), str(value["package"]), value["version"], value["opened_day"], value["fix_by"], value.get("closed_day"), normalize_ecosystem(value.get("ecosystem", "plain")), tuple(value.get("via", ())), value.get("accepted_until"), history)
 
 
 def transition_exposures(current: Mapping[ExposureKey, Exposure | Mapping[str, Any]] | Iterable[Exposure | Mapping[str, Any]], deployments: Mapping[str, Any] | Iterable[Any], advisories: Mapping[str, Any] | Iterable[Any], day: int, releases: Mapping[Any, Any] | Iterable[Any] | None = None) -> ExposureTransition:
     if type(day) is not int or day < 0:
         raise ValueError("invalid day")
-    deployment_map = dict(deployments) if isinstance(deployments, Mapping) else {str(_field(item, "deployment_id")): item for item in deployments}
+    raw_deployments = dict(deployments) if isinstance(deployments, Mapping) else {str(_field(item, "deployment_id")): item for item in deployments}
+    deployment_map = {
+        deployment_id: deployment_as_of(item, day) if _scan_records(item) else item
+        for deployment_id, item in raw_deployments.items()
+    }
     advisory_map = dict(advisories) if isinstance(advisories, Mapping) else {str(_field(item, "advisory_id")): item for item in advisories}
     values = current.values() if isinstance(current, Mapping) else current
     previous = {_exposure_from(item).key: _exposure_from(item) for item in values}
@@ -554,13 +785,18 @@ def transition_exposures(current: Mapping[ExposureKey, Exposure | Mapping[str, A
     for key, exposure in previous.items():
         deployment = deployment_map.get(exposure.deployment_id)
         advisory = advisory_map.get(exposure.advisory_id)
+        state = advisory_state_on_day(advisory, day) if advisory is not None else None
         package_item = _package_records(deployment).get((exposure.ecosystem, exposure.package)) if deployment is not None else None
-        exposed = package_item is not None and advisory is not None and _advisory_ecosystem(advisory) == exposure.ecosystem and in_any_range(_package_version(package_item, exposure.ecosystem), _advisory_ranges(advisory), exposure.ecosystem)
+        exposed = package_item is not None and state is not None and advisory_is_active(advisory, day) and _advisory_ecosystem(advisory) == exposure.ecosystem and in_any_range(_package_version(package_item, exposure.ecosystem), _advisory_ranges(state), exposure.ecosystem)
         if exposed:
             via = exposure.via
             if releases is not None:
                 via = tuple(exposure_via(exposure, deployment, releases))
-            open_exposures[key] = replace(exposure, version=_package_version(package_item, exposure.ecosystem), via=via)
+            version = _package_version(package_item, exposure.ecosystem)
+            history = exposure.history
+            if version != exposure.version or via != exposure.via:
+                history = history + ({"day": day, "version": version, "via": list(via)},)
+            open_exposures[key] = replace(exposure, version=version, fix_by=fix_by_for(_field(state, "severity", 0), exposure.opened_day), via=via, accepted_until=accepted_until_for(state, exposure.deployment_id, exposure.advisory_id, day), history=history)
         else:
             closed.append(replace(exposure, closed_day=day))
     for deployment_id, deployment in deployment_map.items():
@@ -572,30 +808,37 @@ def transition_exposures(current: Mapping[ExposureKey, Exposure | Mapping[str, A
             key = (str(deployment_id), str(advisory_id))
             if key in open_exposures or item is None:
                 continue
+            if not advisory_is_active(advisory, day):
+                continue
             version = _package_version(item, eco)
-            if in_any_range(version, _advisory_ranges(advisory), eco):
+            state = advisory_state_on_day(advisory, day)
+            if in_any_range(version, _advisory_ranges(state, eco), eco):
                 via = () if releases is None else tuple(exposure_via(Exposure(str(deployment_id), str(advisory_id), str(package), version, day, 0, ecosystem=eco), deployment, releases))
-                open_exposures[key] = Exposure(str(deployment_id), str(advisory_id), str(package), version, day, fix_by_for(_field(advisory, "severity"), day), ecosystem=eco, via=via)
+                open_exposures[key] = Exposure(str(deployment_id), str(advisory_id), str(package), version, day, fix_by_for(_field(state, "severity", 0), day), ecosystem=eco, via=via, accepted_until=accepted_until_for(state, str(deployment_id), str(advisory_id), day), history=({"day": day, "version": version, "via": list(via)},))
     return ExposureTransition(open_exposures, tuple(sorted(closed, key=lambda x: x.key)))
 
 
-def exposure_weight(exposure: Exposure | Mapping[str, Any], deployment: Any, advisory: Any, day: int) -> int:
+def exposure_weight(exposure: Exposure | Mapping[str, Any], deployment: Any, advisory: Any, day: int, acceptances: Any = None) -> int:
     item = _exposure_from(exposure)
+    if exposure_accepted(item, advisory, day, acceptances):
+        return 0
     criticality, _ = deployment_settings_on_day(deployment, day)
-    factor = 10 if _field(advisory, "exploited_day") is not None and _field(advisory, "exploited_day") <= day else 1
-    if day > item.fix_by:
+    state = advisory_state_on_day(advisory, day)
+    factor = 10 if exploited_day_on_day(advisory, day) is not None else 1
+    fix_by = fix_by_for(_field(state, "severity", 0), item.opened_day)
+    if day > fix_by:
         factor *= 5
-    return criticality * _field(advisory, "severity") * factor
+    return criticality * _field(state, "severity") * factor
 
 
-def exposure_record(exposure: Exposure | Mapping[str, Any], advisory: Any, day: int, deployment: Any | None = None, releases: Mapping[Any, Any] | Iterable[Any] | None = None) -> dict[str, Any]:
+def exposure_record(exposure: Exposure | Mapping[str, Any], advisory: Any, day: int, deployment: Any | None = None, releases: Mapping[Any, Any] | Iterable[Any] | None = None, acceptances: Any = None) -> dict[str, Any]:
     item = _exposure_from(exposure)
     if deployment is not None and releases is not None:
         item = replace(item, via=tuple(exposure_via(item, deployment, releases)))
-    return item.as_dict(day=day, advisory=advisory)
+    return item.as_dict(day=day, advisory=advisory, acceptances=acceptances)
 
 
-def exposures_as_of(exposures: Mapping[Any, Any] | Iterable[Any], as_of: int, deployments: Mapping[str, Any] | None = None, releases: Mapping[Any, Any] | Iterable[Any] | None = None) -> tuple[Exposure, ...]:
+def exposures_as_of(exposures: Mapping[Any, Any] | Iterable[Any], as_of: int, deployments: Mapping[str, Any] | None = None, releases: Mapping[Any, Any] | Iterable[Any] | None = None, advisories: Mapping[str, Any] | None = None, acceptances: Any = None) -> tuple[Exposure, ...]:
     """Filter exposure history to those open at the end of ``as_of``."""
     if type(as_of) is not int or as_of < 0:
         raise ValueError("invalid as_of")
@@ -612,6 +855,9 @@ def exposures_as_of(exposures: Mapping[Any, Any] | Iterable[Any], as_of: int, de
                 chosen = entry
         if chosen is not None:
             item = replace(item, version=chosen.get("version", item.version), via=tuple(chosen.get("via", item.via)))
+        if advisories is not None and item.advisory_id in advisories:
+            state = advisory_state_on_day(advisories[item.advisory_id], as_of)
+            item = replace(item, fix_by=fix_by_for(_field(state, "severity", 0), item.opened_day), accepted_until=accepted_until_for(state, item.deployment_id, item.advisory_id, as_of, acceptances))
         if deployments is not None and releases is not None:
             deployment = deployments.get(item.deployment_id)
             if deployment is not None:
@@ -620,8 +866,42 @@ def exposures_as_of(exposures: Mapping[Any, Any] | Iterable[Any], as_of: int, de
     return tuple(sorted(result, key=lambda value: (value.deployment_id, value.advisory_id)))
 
 
-def reconstruct_exposures_as_of(exposures: Mapping[Any, Any] | Iterable[Any], as_of: int, deployments: Mapping[str, Any] | None = None, releases: Mapping[Any, Any] | Iterable[Any] | None = None) -> tuple[Exposure, ...]:
-    return exposures_as_of(exposures, as_of, deployments, releases)
+def reconstruct_exposures_as_of(exposures: Mapping[Any, Any] | Iterable[Any], as_of: int, deployments: Mapping[str, Any] | None = None, releases: Mapping[Any, Any] | Iterable[Any] | None = None, advisories: Mapping[str, Any] | None = None, acceptances: Any = None) -> tuple[Exposure, ...]:
+    return exposures_as_of(exposures, as_of, deployments, releases, advisories, acceptances)
+
+
+def replay_exposures(deployments: Mapping[str, Any] | Iterable[Any], advisories: Mapping[str, Any] | Iterable[Any], releases: Mapping[Any, Any] | Iterable[Any], as_of: int, *, event_days: Iterable[int] | None = None) -> tuple[Exposure, ...]:
+    """Replay scan/advisory/release moments to reconstruct open exposures."""
+    if type(as_of) is not int or as_of < 0:
+        raise ValueError("invalid as_of")
+    deployment_map = dict(deployments) if isinstance(deployments, Mapping) else {str(_field(item, "deployment_id")): item for item in deployments}
+    advisory_map = dict(advisories) if isinstance(advisories, Mapping) else {str(_field(item, "advisory_id")): item for item in advisories}
+    days: set[int] = {0}
+    if event_days is not None:
+        days.update(value for value in event_days if type(value) is int and 0 <= value <= as_of)
+    for deployment in deployment_map.values():
+        days.update(scan["day"] for scan in _scan_records(deployment) if type(scan.get("day")) is int and 0 <= scan["day"] <= as_of)
+    for advisory in advisory_map.values():
+        published = _field(advisory, "published_day", _field(advisory, "day", 0))
+        if type(published) is int and 0 <= published <= as_of:
+            days.add(published)
+        days.update(item["day"] for item in _revision_records(advisory) if 0 <= item["day"] <= as_of)
+        for item in _field(advisory, "withdrawals", ()) or ():
+            value = _field(item, "day", item if type(item) is int else None)
+            if type(value) is int and 0 <= value <= as_of:
+                days.add(value)
+    release_values = releases.values() if isinstance(releases, Mapping) else releases
+    for release in release_values or ():
+        values = release if isinstance(release, (list, tuple)) else (release,)
+        for item in values:
+            value = _field(item, "day")
+            if type(value) is int and 0 <= value <= as_of:
+                days.add(value)
+    current: dict[ExposureKey, Exposure] = {}
+    for day in sorted(days):
+        transition = transition_exposures(current, deployment_map, advisory_map, day, releases)
+        current = transition.open_exposures
+    return tuple(sorted(current.values(), key=lambda item: item.key))
 
 
 def _exposure_items(exposures: Mapping[Any, Any] | Iterable[Any]) -> list[Exposure]:
@@ -629,11 +909,11 @@ def _exposure_items(exposures: Mapping[Any, Any] | Iterable[Any]) -> list[Exposu
     return [_exposure_from(item) for item in values]
 
 
-def summarize_exposures(exposures: Mapping[Any, Any] | Iterable[Any], deployments: Mapping[str, Any], advisories: Mapping[str, Any], day: int) -> dict[str, int]:
+def summarize_exposures(exposures: Mapping[Any, Any] | Iterable[Any], deployments: Mapping[str, Any], advisories: Mapping[str, Any], day: int, acceptances: Any = None) -> dict[str, int]:
     items = _exposure_items(exposures)
-    overdue = sum(day > item.fix_by for item in items)
-    exploited = sum(_field(advisories.get(item.advisory_id), "exploited_day") is not None and _field(advisories.get(item.advisory_id), "exploited_day") <= day for item in items if item.advisory_id in advisories)
-    risk = sum(exposure_weight(item, deployments[item.deployment_id], advisories[item.advisory_id], day) for item in items if item.deployment_id in deployments and item.advisory_id in advisories)
+    overdue = sum(not exposure_accepted(item, advisories.get(item.advisory_id), day, acceptances) and day > fix_by_for(_field(advisory_state_on_day(advisories[item.advisory_id], day), "severity", 0), item.opened_day) for item in items if item.advisory_id in advisories)
+    exploited = sum(exploited_day_on_day(advisories[item.advisory_id], day) is not None for item in items if item.advisory_id in advisories)
+    risk = sum(exposure_weight(item, deployments[item.deployment_id], advisories[item.advisory_id], day, acceptances) for item in items if item.deployment_id in deployments and item.advisory_id in advisories)
     return {"day": day, "open_exposures": len(items), "overdue": overdue, "exploited_open": exploited, "risk": risk}
 
 
@@ -822,14 +1102,25 @@ def _frozen_arg(frozen: Any, deployment_id: str, deployment: Any, day: int) -> b
     return deployment_frozen(deployment, day)
 
 
-def rank_plan_candidates(exposures: Mapping[Any, Any] | Iterable[Any], deployments: Mapping[str, Any], advisories: Mapping[str, Any], releases: Mapping[Any, Any] | Iterable[Any], day: int, *, yanked: Any = None, frozen: Any = None) -> tuple["PlanUpgrade", ...]:
+def rank_plan_candidates(exposures: Mapping[Any, Any] | Iterable[Any], deployments: Mapping[str, Any], advisories: Mapping[str, Any], releases: Mapping[Any, Any] | Iterable[Any], day: int, *, yanked: Any = None, frozen: Any = None, acceptances: Any = None) -> tuple["PlanUpgrade", ...]:
     table = _release_table(releases, yanked)
     settings = {key: deployment_settings_on_day(value, day) for key, value in deployments.items()}
+    advisory_states = {key: advisory_state_on_day(value, day) for key, value in advisories.items()}
+    advisory_active = {key: advisory_is_active(value, day) for key, value in advisories.items()}
+    advisory_exploited = {key: exploited_day_on_day(value, day) is not None for key, value in advisories.items()}
+    acceptance_cache: dict[tuple[str, str], int | None] = {}
     ranked: list[tuple[int, str, str, PlanUpgrade]] = []
     for exposure in _exposure_items(exposures):
         deployment = deployments.get(exposure.deployment_id)
         advisory = advisories.get(exposure.advisory_id)
         if deployment is None or advisory is None or _advisory_ecosystem(advisory) != exposure.ecosystem:
+            continue
+        if not advisory_active.get(exposure.advisory_id, False):
+            continue
+        acceptance_key = (exposure.deployment_id, exposure.advisory_id)
+        if acceptance_key not in acceptance_cache:
+            acceptance_cache[acceptance_key] = accepted_until_for(advisory, *acceptance_key, day, acceptances)
+        if acceptance_cache[acceptance_key] is not None or exposure.accepted_until is not None and day <= exposure.accepted_until:
             continue
         criticality, windows = settings[exposure.deployment_id]
         if day % 7 not in windows or _frozen_arg(frozen, exposure.deployment_id, deployment, day):
@@ -838,14 +1129,15 @@ def rank_plan_candidates(exposures: Mapping[Any, Any] | Iterable[Any], deploymen
         if item is None:
             continue
         current = parse_version(_package_version(item, exposure.ecosystem), exposure.ecosystem)
-        ranges = _advisory_ranges(advisory, exposure.ecosystem)
+        state = advisory_states[exposure.advisory_id]
+        ranges = _advisory_ranges(state, exposure.ecosystem)
         candidate = next((r for r in table.get((exposure.ecosystem, exposure.package), ()) if not r.yanked and compare_versions(r.parsed, current, exposure.ecosystem) > 0 and not any(x.contains(r.parsed) for x in ranges)), None)
         if candidate is None:
             continue
-        weight = criticality * _field(advisory, "severity")
-        if _field(advisory, "exploited_day") is not None and _field(advisory, "exploited_day") <= day:
+        weight = criticality * _field(state, "severity", 0)
+        if advisory_exploited.get(exposure.advisory_id, False):
             weight *= 10
-        if day > exposure.fix_by:
+        if day > fix_by_for(_field(state, "severity", 0), exposure.opened_day):
             weight *= 5
         ranked.append((-weight, exposure.deployment_id, exposure.advisory_id, PlanUpgrade(exposure.deployment_id, exposure.package, candidate.version, exposure.advisory_id, exposure.ecosystem)))
     ranked.sort(key=lambda x: (x[0], x[1], x[2]))
@@ -1007,14 +1299,14 @@ def plan_slot_count(upgrades: Iterable[PlanUpgrade]) -> int:
     return len({upgrade_slot_key(item) for item in upgrades})
 
 
-def build_plan(slots: int, exposures: Mapping[Any, Any] | Iterable[Any], deployments: Mapping[str, Any], advisories: Mapping[str, Any], releases: Mapping[Any, Any] | Iterable[Any], day: int, *, yanked: Any = None, frozen: Any = None) -> tuple[PlanUpgrade, ...]:
+def build_plan(slots: int, exposures: Mapping[Any, Any] | Iterable[Any], deployments: Mapping[str, Any], advisories: Mapping[str, Any], releases: Mapping[Any, Any] | Iterable[Any], day: int, *, yanked: Any = None, frozen: Any = None, acceptances: Any = None) -> tuple[PlanUpgrade, ...]:
     if type(slots) is not int or not 0 <= slots <= 1000:
         raise ValueError("slots must be between 0 and 1000")
     selected: list[PlanUpgrade] = []
     used_pairs: set[tuple[str, str, str]] = set()
     used_slots: set[tuple[Any, ...]] = set()
     exposure_map = {(item.deployment_id, item.advisory_id): item for item in _exposure_items(exposures)}
-    ranked = rank_plan_candidates(exposures, deployments, advisories, releases, day, yanked=yanked, frozen=frozen)
+    ranked = rank_plan_candidates(exposures, deployments, advisories, releases, day, yanked=yanked, frozen=frozen, acceptances=acceptances)
 
     def try_add(candidate: PlanUpgrade, sets: Iterable[tuple[PlanUpgrade, ...]]) -> bool:
         for complete in sets:
@@ -1078,5 +1370,5 @@ def build_plan(slots: int, exposures: Mapping[Any, Any] | Iterable[Any], deploym
 
 
 __all__ = [
-    "ECOSYSTEMS", "Exposure", "ExposureKey", "ExposureTransition", "PackageKey", "ParsedVersion", "PlanUpgrade", "ReleaseCandidate", "Requirement", "Version", "VersionRange", "allowed_upgrade_set_for_exposure", "allowed_upgrade_sets_for_exposure", "apply_deployment_change", "build_plan", "compare_versions", "dependency_graph", "deployment_as_of", "deployment_frozen", "deployment_packages_as_of", "deployment_settings_on_day", "equivalent_versions", "exposure_record", "exposure_via", "exposure_weight", "exposures_as_of", "fix_by_for", "in_any_range", "is_frozen", "normalize_ecosystem", "normalize_requires", "package_identity", "parse_range", "parse_version", "plan_slot_count", "range_contains", "rank_plan_candidates", "reconstruct_deployment_as_of", "reconstruct_exposures_as_of", "release_record", "release_requires", "requirements_hold", "requirements_hold_for", "select_release_candidate", "summarize_exposures", "top_level_packages", "transition_exposures", "upgrade_set_allowed", "upgrade_slot_key", "via_for_exposure", "version_text", "window_includes"
+    "ECOSYSTEMS", "Exposure", "ExposureKey", "ExposureTransition", "PackageKey", "ParsedVersion", "PlanUpgrade", "ReleaseCandidate", "Requirement", "Version", "VersionRange", "accepted_until_for", "acceptance_record", "advisory_is_active", "advisory_state_on_day", "allowed_upgrade_set_for_exposure", "allowed_upgrade_sets_for_exposure", "append_acceptance", "apply_advisory_amendment", "apply_advisory_withdrawal", "apply_deployment_change", "apply_exploit_flag", "build_plan", "compare_versions", "dependency_graph", "deployment_as_of", "deployment_frozen", "deployment_last_scan_day", "deployment_packages_as_of", "deployment_settings_on_day", "equivalent_versions", "exposure_accepted", "exposure_record", "exposure_via", "exposure_weight", "exposures_as_of", "exploited_day_on_day", "fix_by_for", "in_any_range", "is_frozen", "known_event_prefix", "normalize_ecosystem", "normalize_requires", "package_identity", "parse_range", "parse_version", "plan_slot_count", "range_contains", "rank_plan_candidates", "record_scan", "reconstruct_deployment_as_of", "reconstruct_exposures_as_of", "release_record", "release_requires", "replay_exposures", "requirements_hold", "requirements_hold_for", "select_release_candidate", "summarize_exposures", "top_level_packages", "transition_exposures", "upgrade_set_allowed", "upgrade_slot_key", "via_for_exposure", "version_text", "window_includes"
 ]
