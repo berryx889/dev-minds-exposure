@@ -7,10 +7,12 @@ The optional ecosystem arguments keep the Stage 1 plain call signatures valid.
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from functools import cmp_to_key
 import re
+import threading
 from typing import Any, NamedTuple
 
 
@@ -18,6 +20,10 @@ ECOSYSTEMS = ("plain", "wren", "heron", "crane")
 Version = tuple[int, int, int]
 ExposureKey = tuple[str, str]
 PackageKey = tuple[str, str]
+
+_REPLAY_CACHE_LIMIT = 256
+_REPLAY_CACHE: OrderedDict[str, tuple[Exposure, ...]] = OrderedDict()
+_REPLAY_CACHE_LOCK = threading.RLock()
 
 _NUMBER = r"(?:0|[1-9][0-9]{0,8})"
 _VERSION_RE = re.compile(rf"^({_NUMBER})\.({_NUMBER})\.({_NUMBER})$")
@@ -904,9 +910,20 @@ def replay_exposures(deployments: Mapping[str, Any] | Iterable[Any], advisories:
         raise ValueError("invalid as_of")
     deployment_map = dict(deployments) if isinstance(deployments, Mapping) else {str(_field(item, "deployment_id")): item for item in deployments}
     advisory_map = dict(advisories) if isinstance(advisories, Mapping) else {str(_field(item, "advisory_id")): item for item in advisories}
+    event_day_values = None if event_days is None else tuple(event_days)
+    release_values = tuple(releases.values()) if isinstance(releases, Mapping) else releases
+    cacheable = isinstance(releases, Mapping) or isinstance(releases, (tuple, list))
+    cache_key = None
+    if cacheable:
+        cache_key = repr((deployment_map, advisory_map, release_values, as_of, event_day_values))
+        with _REPLAY_CACHE_LOCK:
+            cached = _REPLAY_CACHE.get(cache_key)
+            if cached is not None:
+                _REPLAY_CACHE.move_to_end(cache_key)
+                return tuple(replace(item, history=tuple(dict(entry) for entry in item.history)) for item in cached)
     days: set[int] = {0}
-    if event_days is not None:
-        days.update(value for value in event_days if type(value) is int and 0 <= value <= as_of)
+    if event_day_values is not None:
+        days.update(value for value in event_day_values if type(value) is int and 0 <= value <= as_of)
     for deployment in deployment_map.values():
         days.update(scan["day"] for scan in _scan_records(deployment) if type(scan.get("day")) is int and 0 <= scan["day"] <= as_of)
     for advisory in advisory_map.values():
@@ -918,7 +935,6 @@ def replay_exposures(deployments: Mapping[str, Any] | Iterable[Any], advisories:
             value = _field(item, "day", item if type(item) is int else None)
             if type(value) is int and 0 <= value <= as_of:
                 days.add(value)
-    release_values = releases.values() if isinstance(releases, Mapping) else releases
     for release in release_values or ():
         values = release if isinstance(release, (list, tuple)) else (release,)
         for item in values:
@@ -930,7 +946,14 @@ def replay_exposures(deployments: Mapping[str, Any] | Iterable[Any], advisories:
     for day in sorted(days):
         transition = transition_exposures(current, deployment_map, advisory_map, day, release_table)
         current = transition.open_exposures
-    return tuple(sorted(current.values(), key=lambda item: item.key))
+    result = tuple(sorted(current.values(), key=lambda item: item.key))
+    if cache_key is not None:
+        with _REPLAY_CACHE_LOCK:
+            _REPLAY_CACHE[cache_key] = result
+            _REPLAY_CACHE.move_to_end(cache_key)
+            while len(_REPLAY_CACHE) > _REPLAY_CACHE_LIMIT:
+                _REPLAY_CACHE.popitem(last=False)
+    return tuple(replace(item, history=tuple(dict(entry) for entry in item.history)) for item in result)
 
 
 def _exposure_items(exposures: Mapping[Any, Any] | Iterable[Any]) -> list[Exposure]:
