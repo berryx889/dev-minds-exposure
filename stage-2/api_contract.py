@@ -22,6 +22,7 @@ from urllib.parse import parse_qsl, unquote, urlsplit
 
 
 PACKAGE_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
+ECOSYSTEMS = frozenset({"plain", "wren", "heron", "crane"})
 ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
 VERSION_RE = re.compile(r"^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$")
 TOKEN_RE = re.compile(r"^Bearer ([^\r\n]+)$")
@@ -118,6 +119,12 @@ def validate_package(value: Any, *, field: str = "package") -> str:
     return value
 
 
+def validate_ecosystem(value: Any, *, field: str = "ecosystem") -> str:
+    if not isinstance(value, str) or value not in ECOSYSTEMS:
+        _fail(f"{field} is invalid")
+    return value
+
+
 def validate_token(value: Any, *, field: str = "token") -> str:
     return _string(value, name=field, nonempty=True)
 
@@ -162,47 +169,129 @@ def validate_windows(value: Any, *, field: str = "windows") -> list[int]:
     return list(value)
 
 
-def parse_version(value: Any, *, field: str = "version") -> tuple[int, int, int]:
-    value = _string(value, name=field)
-    match = VERSION_RE.fullmatch(value)
+def _number(text: str, *, field: str, leading_zero: bool = False) -> int:
+    if not re.fullmatch(r"[0-9]{1,9}", text) or (not leading_zero and len(text) > 1 and text[0] == "0"):
+        _fail(f"{field} is invalid")
+    return int(text)
+
+
+def _version_parts(value: str, ecosystem: str, field: str) -> tuple[Any, ...]:
+    if len(value) > 64:
+        _fail(f"{field} is invalid")
+    if ecosystem == "plain":
+        match = VERSION_RE.fullmatch(value)
+        if not match:
+            _fail(f"{field} is invalid")
+        return tuple(int(part) for part in match.groups())
+    if ecosystem == "wren":
+        match = re.fullmatch(r"([0-9]+)\.([0-9]+)\.([0-9]+)(?:-([0-9A-Za-z.-]+))?(?:\+([0-9A-Za-z.-]+))?", value)
+        if not match:
+            _fail(f"{field} is invalid")
+        major, minor, patch, pre, _build = match.groups()
+        base = tuple(_number(part, field=field) for part in (major, minor, patch))
+        ids: tuple[tuple[int, Any], ...] = ()
+        if pre is not None:
+            raw_ids = pre.split(".")
+            if any(not item for item in raw_ids):
+                _fail(f"{field} is invalid")
+            normalized: list[tuple[int, Any]] = []
+            for item in raw_ids:
+                if item.isdigit():
+                    normalized.append((1, _number(item, field=field)))
+                else:
+                    normalized.append((0, item))
+            ids = tuple(normalized)
+        return (base, 1 if pre is None else 0, ids)
+    if ecosystem == "heron":
+        match = re.fullmatch(r"(?:(\d{1,9})!)?([0-9]+(?:\.[0-9]+){0,4})(?:(a|b|rc|\.post|\.dev)([0-9]{1,9}))?", value)
+        if not match:
+            _fail(f"{field} is invalid")
+        epoch, release, kind, number = match.groups()
+        release_parts = tuple(_number(part, field=field) for part in release.split("."))
+        suffix_rank = {".dev": 0, "a": 1, "b": 2, "rc": 3, None: 4, ".post": 5}[kind]
+        return (_number(epoch, field=field) if epoch else 0, release_parts, suffix_rank, _number(number, field=field) if number else 0)
+    match = re.fullmatch(r"(?:(\d{1,9}):)?([0-9][0-9A-Za-z.+~]*)(?:-([0-9A-Za-z.+~]+))?", value)
     if not match:
         _fail(f"{field} is invalid")
-    return tuple(int(part) for part in match.groups())  # type: ignore[return-value]
+    epoch, upstream, revision = match.groups()
+    for part in (upstream, revision or "0"):
+        for digits in re.findall(r"[0-9]+", part):
+            if len(digits) > 9:
+                _fail(f"{field} is invalid")
+    return (_number(epoch, field=field) if epoch else 0, upstream, revision or "0")
 
 
-def validate_version(value: Any, *, field: str = "version") -> str:
-    parse_version(value, field=field)
+def _crane_part_compare(left: str, right: str) -> int:
+    def runs(text: str) -> list[tuple[bool, str]]:
+        result: list[tuple[bool, str]] = []
+        for match in re.finditer(r"[0-9]+|[^0-9]+", text):
+            result.append((match.group(0)[0].isdigit(), match.group(0)))
+        return result
+    a, b = runs(left), runs(right)
+    for index in range(max(len(a), len(b))):
+        if index >= len(a): return -1
+        if index >= len(b): return 1
+        an, av = a[index]; bn, bv = b[index]
+        if an and bn:
+            avn, bvn = int(av), int(bv)
+            if avn != bvn: return (avn > bvn) - (avn < bvn)
+        elif an != bn:
+            # An empty/non-digit run sorts as a string before the following number.
+            return -1 if not an else 1
+        else:
+            for ac, bc in zip(av, bv):
+                if ac == bc: continue
+                rank = {"~": 0, "": 1, ".": 3, "+": 4}
+                ar, br = rank.get(ac, 2), rank.get(bc, 2)
+                return (ar > br) - (ar < br) if ar != br else (ac > bc) - (ac < bc)
+            if len(av) != len(bv): return (len(av) > len(bv)) - (len(av) < len(bv))
+    return 0
+
+
+def compare_versions(left: str, right: str, *, ecosystem: str = "plain") -> int:
+    ecosystem = validate_ecosystem(ecosystem)
+    a, b = _version_parts(_string(left, name="version"), ecosystem, "version"), _version_parts(_string(right, name="version"), ecosystem, "version")
+    if ecosystem != "crane":
+        return (a > b) - (a < b)
+    if a[0] != b[0]: return (a[0] > b[0]) - (a[0] < b[0])
+    result = _crane_part_compare(a[1], b[1])
+    return result or _crane_part_compare(a[2], b[2])
+
+
+def parse_version(value: Any, *, field: str = "version", ecosystem: str = "plain") -> tuple[Any, ...]:
+    value = _string(value, name=field)
+    validate_ecosystem(ecosystem)
+    return _version_parts(value, ecosystem, field)
+
+
+def validate_version(value: Any, *, field: str = "version", ecosystem: str = "plain") -> str:
+    parse_version(value, field=field, ecosystem=ecosystem)
     return value
 
 
-def compare_versions(left: str, right: str) -> int:
-    """Compare validated versions numerically, returning -1, 0, or 1."""
-    a, b = parse_version(left), parse_version(right)
-    return (a > b) - (a < b)
-
-
-def validate_range(value: Any, *, field: str = "range") -> dict[str, str | None]:
+def validate_range(value: Any, *, field: str = "range", ecosystem: str = "plain") -> dict[str, str | None]:
+    validate_ecosystem(ecosystem)
     value = _object(value, name=field)
     _exact_fields(value, {"introduced", "fixed"}, name=field)
     _required(value, {"introduced", "fixed"}, name=field)
     introduced = value["introduced"]
     fixed = value["fixed"]
     if introduced is not None:
-        validate_version(introduced, field=f"{field}.introduced")
+        validate_version(introduced, field=f"{field}.introduced", ecosystem=ecosystem)
     if fixed is not None:
-        validate_version(fixed, field=f"{field}.fixed")
-    if introduced is not None and fixed is not None and compare_versions(introduced, fixed) >= 0:
+        validate_version(fixed, field=f"{field}.fixed", ecosystem=ecosystem)
+    if introduced is not None and fixed is not None and compare_versions(introduced, fixed, ecosystem=ecosystem) >= 0:
         _fail(f"{field}.introduced must be older than fixed")
     return {"introduced": introduced, "fixed": fixed}
 
 
-def version_in_range(version: str, version_range: Mapping[str, str | None]) -> bool:
+def version_in_range(version: str, version_range: Mapping[str, str | None], *, ecosystem: str = "plain") -> bool:
     """Return whether a version is in a validated half-open range."""
-    current = parse_version(version)
+    current = parse_version(version, ecosystem=ecosystem)
     introduced = version_range.get("introduced")
     fixed = version_range.get("fixed")
-    return (introduced is None or current >= parse_version(introduced)) and (
-        fixed is None or current < parse_version(fixed)
+    return (introduced is None or compare_versions(version, introduced, ecosystem=ecosystem) >= 0) and (
+        fixed is None or compare_versions(version, fixed, ecosystem=ecosystem) < 0
     )
 
 
@@ -341,15 +430,18 @@ _ROUTES: tuple[tuple[str, str, frozenset[str], str, str, bool, bool], ...] = (
     ("POST", "/_test/import", frozenset(), "import", "none", False, True),
     ("POST", "/tokens", frozenset({"ops"}), "tokens", "none", True, False),
     ("POST", "/releases", frozenset({"feed"}), "release", "none", True, False),
+    ("POST", "/yanks", frozenset({"feed"}), "yank", "none", True, False),
     ("POST", "/advisories", frozenset({"feed"}), "advisory", "none", True, False),
     ("POST", "/advisories/{advisory_id}/exploited", frozenset({"feed"}), "day", "none", True, False),
     ("GET", "/advisories/{advisory_id}", frozenset({"ops"}), "none", "none", False, False),
     ("POST", "/deployments/{deployment_id}/scans", frozenset({"scanner"}), "scan", "none", True, False),
     ("GET", "/deployments/{deployment_id}", frozenset({"team", "ops"}), "none", "none", False, False),
     ("POST", "/deployments/{deployment_id}/changes", frozenset({"ops"}), "change", "none", True, False),
+    ("POST", "/freezes", frozenset({"team", "ops"}), "freeze", "none", True, False),
     ("GET", "/exposures", frozenset({"team", "ops"}), "none", "exposures", False, False),
     ("POST", "/plans", frozenset({"ops"}), "plan", "none", True, False),
     ("GET", "/summary", frozenset({"ops"}), "none", "none", False, False),
+    ("GET", "/dashboard", frozenset(), "none", "none", False, True),
 )
 
 
@@ -380,14 +472,16 @@ def _validate_packages(value: Any, *, name: str = "packages") -> list[dict[str, 
     seen: set[str] = set()
     for index, item in enumerate(value):
         item = _object(item, name=f"{name}[{index}]")
-        _exact_fields(item, {"package", "version"}, name=f"{name}[{index}]")
+        _exact_fields(item, {"ecosystem", "package", "version"}, name=f"{name}[{index}]")
         _required(item, {"package", "version"}, name=f"{name}[{index}]")
+        ecosystem = validate_ecosystem(item.get("ecosystem", "plain"), field=f"{name}[{index}].ecosystem")
         package = validate_package(item["package"], field=f"{name}[{index}].package")
-        version = validate_version(item["version"], field=f"{name}[{index}].version")
-        if package in seen:
+        version = validate_version(item["version"], field=f"{name}[{index}].version", ecosystem=ecosystem)
+        key = ecosystem + "\x00" + package
+        if key in seen:
             _fail(f"{name} contains package more than once")
-        seen.add(package)
-        result.append({"package": package, "version": version})
+        seen.add(key)
+        result.append({"ecosystem": ecosystem, "package": package, "version": version})
     return result
 
 
@@ -473,24 +567,37 @@ def _validate_body(kind: str, body: Any) -> Any:
         validate_day(value["day"])
         return value
     if kind == "release":
-        _exact_fields(value, {"package", "version", "day"})
+        _exact_fields(value, {"ecosystem", "package", "version", "day"})
         _required(value, {"package", "version", "day"})
+        ecosystem = validate_ecosystem(value.get("ecosystem", "plain"))
         validate_package(value["package"])
-        validate_version(value["version"])
+        validate_version(value["version"], ecosystem=ecosystem)
         validate_day(value["day"])
+        value["ecosystem"] = ecosystem
+        return value
+    if kind == "yank":
+        _exact_fields(value, {"ecosystem", "package", "version", "day"})
+        _required(value, {"package", "version", "day"})
+        ecosystem = validate_ecosystem(value.get("ecosystem", "plain"))
+        validate_package(value["package"])
+        validate_version(value["version"], ecosystem=ecosystem)
+        validate_day(value["day"])
+        value["ecosystem"] = ecosystem
         return value
     if kind == "advisory":
-        _exact_fields(value, {"advisory_id", "package", "ranges", "severity", "likelihood", "day"})
+        _exact_fields(value, {"advisory_id", "ecosystem", "package", "ranges", "severity", "likelihood", "day"})
         _required(value, {"advisory_id", "package", "ranges", "severity", "likelihood", "day"})
         validate_id(value["advisory_id"], field="advisory_id")
+        ecosystem = validate_ecosystem(value.get("ecosystem", "plain"))
         validate_package(value["package"])
         if not isinstance(value["ranges"], list) or not 1 <= len(value["ranges"]) <= 10:
             _fail("ranges must contain 1 to 10 ranges")
-        ranges = [validate_range(item, field=f"ranges[{i}]") for i, item in enumerate(value["ranges"])]
+        ranges = [validate_range(item, field=f"ranges[{i}]", ecosystem=ecosystem) for i, item in enumerate(value["ranges"])]
         validate_severity(value["severity"])
         validate_likelihood(value["likelihood"])
         validate_day(value["day"])
         value["ranges"] = ranges
+        value["ecosystem"] = ecosystem
         return value
     if kind == "day":
         _exact_fields(value, {"day"})
@@ -514,6 +621,16 @@ def _validate_body(kind: str, body: Any) -> Any:
         if "windows" in value:
             validate_windows(value["windows"])
         return value
+    if kind == "freeze":
+        _exact_fields(value, {"deployment_id", "from", "until", "day"})
+        _required(value, {"deployment_id", "from", "until", "day"})
+        validate_id(value["deployment_id"], field="deployment_id")
+        day = validate_day(value["day"])
+        start = validate_day(value["from"], field="from")
+        until = validate_day(value["until"], field="until")
+        if start < day or until < start:
+            _fail("freeze day range is invalid")
+        return value
     if kind == "plan":
         _exact_fields(value, {"day", "slots"})
         _required(value, {"day", "slots"})
@@ -531,7 +648,7 @@ def _validate_query(kind: str, query: Mapping[str, Any]) -> dict[str, Any]:
         return {}
     if kind != "exposures":
         _fail(f"unsupported contract query kind {kind!r}")
-    _exact_fields(query, {"deployment_id", "limit", "after"}, name="query")
+    _exact_fields(query, {"deployment_id", "limit", "after", "ecosystem"}, name="query")
     if "deployment_id" in query:
         validate_id(query["deployment_id"], field="deployment_id")
     if "limit" in query:
@@ -548,6 +665,8 @@ def _validate_query(kind: str, query: Mapping[str, Any]) -> dict[str, Any]:
         left, right = after.split("/")
         validate_id(left, field="after.deployment_id")
         validate_id(right, field="after.advisory_id")
+    if "ecosystem" in query:
+        query["ecosystem"] = validate_ecosystem(query["ecosystem"], field="query.ecosystem")
     return query
 
 
@@ -600,7 +719,7 @@ def validate_request(
             except (TypeError, ValueError):
                 _fail("repeated_request hook must return (status, body) or None")
             raise IdempotencyReplay(status, response_body)
-    if route.body_kind in {"tokens", "release", "advisory", "day", "scan", "change", "plan"}:
+    if route.body_kind in {"tokens", "release", "yank", "advisory", "day", "scan", "change", "freeze", "plan"}:
         day = decoded.get("day")
         if hooks.current_day is not None and day < hooks.current_day():
             raise ContractError("stale_time", "request day is older than accepted time", 409)
