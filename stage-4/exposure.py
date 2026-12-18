@@ -1285,7 +1285,22 @@ def _dependency_closure(deployment: Any, initial: Iterable[PlanUpgrade], table: 
                 if requirement.range.contains(_field(dependency, "version")):
                     continue
                 current = _field(installed[dependency_key], "version")
-                replacement = next(_release_candidates_for(dependency_key, current, table, lambda item, req=requirement: req.range.contains(item.version)), None)
+                options = tuple(_release_candidates_for(
+                    dependency_key, current, table,
+                    lambda item, req=requirement: req.range.contains(item.version)))
+                # Prefer the oldest candidate whose *other* requirements hold
+                # against the current deployment.  A merely edge-compatible
+                # candidate can be a dead end (for example lib003 1.0.8 also
+                # requires an older lib001), while a later release can close
+                # the same dependency without another repair.  Keep the first
+                # edge-compatible option as a fallback when another dependency
+                # is itself expected to be upgraded by the next closure walk.
+                replacement = next((item for item in options if all(
+                    (effective.get((req.ecosystem, req.package)) is None or
+                     req.range.contains(_field(effective[(req.ecosystem, req.package)], "version")))
+                    for req in item.requires)), None)
+                if replacement is None and options:
+                    replacement = options[0]
                 if replacement is None:
                     return None
                 upgrade = PlanUpgrade(_field(deployment, "deployment_id"), dependency_key[1], replacement.version, ecosystem=dependency_key[0])
@@ -1304,7 +1319,13 @@ def _dependency_closure(deployment: Any, initial: Iterable[PlanUpgrade], table: 
             current = _field(installed[requiring_key], "version")
             def compatible(candidate: ReleaseCandidate) -> bool:
                 return all(req.range.contains(_field(effective[(req.ecosystem, req.package)], "version")) for req in candidate.requires if (req.ecosystem, req.package) in effective and (req.ecosystem, req.package) in result) and all(any(r.package == req.package and r.range.contains(_field(effective[(req.ecosystem, req.package)], "version")) for r in candidate.requires) for req in bad_requirements)
-            replacement = next(_release_candidates_for(requiring_key, current, table, compatible), None)
+            options = tuple(_release_candidates_for(requiring_key, current, table, compatible))
+            replacement = next((item for item in options if all(
+                (effective.get((req.ecosystem, req.package)) is None or
+                 req.range.contains(_field(effective[(req.ecosystem, req.package)], "version")))
+                for req in item.requires)), None)
+            if replacement is None and options:
+                replacement = options[0]
             if replacement is None:
                 return None
             upgrade = PlanUpgrade(_field(deployment, "deployment_id"), requiring_key[1], replacement.version, ecosystem=requiring_key[0])
