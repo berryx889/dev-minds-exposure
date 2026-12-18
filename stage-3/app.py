@@ -667,7 +667,8 @@ class ExposureService:
                            for dep_id, dep in self.store.state["deployments"].items()}
             advisories = {adv_id: adv for adv_id, adv in self.store.state["advisories"].items()
                           if adv.get("published_day", 0) <= event_day}
-            transition = contract_transition_exposures(current, deployments, advisories, event_day, releases)
+            event_releases = [release for release in releases if release.get("day", 0) <= event_day]
+            transition = contract_transition_exposures(current, deployments, advisories, event_day, event_releases)
             current = transition.open_exposures
         result = []
         for exposure in current.values():

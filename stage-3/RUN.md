@@ -1,10 +1,10 @@
-# Exposure Stage 2
+# Exposure Stage 3
 
 Build and run the service from the result repository:
 
 ```sh
-docker build -t exposure-stage-2 band-work/result/stage-2
-docker run --rm -e PORT=8080 -p 8080:8080 exposure-stage-2
+docker build -t exposure-stage-3 band-work/result/stage-3
+docker run --rm -e PORT=8080 -p 8080:8080 exposure-stage-3
 ```
 
 The service stores its durable state at `/data/state.json` inside the container. Set
