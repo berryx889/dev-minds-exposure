@@ -185,6 +185,44 @@ class Store:
             "feed_token": None, "scanner_token": None, "ops_token": None,
         }
 
+    @staticmethod
+    def _normalize_state(state: dict[str, Any]) -> None:
+        """Normalize tuple-shaped Stage 1 values after JSON load or import."""
+        state.setdefault("exposure_history", [])
+        state.setdefault("yanks", {})
+        state.setdefault("freezes", {})
+        for releases in state.get("releases", {}).values():
+            if not isinstance(releases, dict):
+                continue
+            for text, version in list(releases.items()):
+                if isinstance(version, dict):
+                    version.setdefault("version", text)
+                    version.setdefault("yanked", False)
+                else:
+                    releases[text] = {"version": text, "day": 0, "yanked": False}
+        for dep in state.get("deployments", {}).values():
+            packages = dep.get("packages", {})
+            if isinstance(packages, dict):
+                normalized = {}
+                for package, value in packages.items():
+                    if isinstance(value, dict):
+                        normalized[package] = value
+                    else:
+                        normalized["plain\x00" + package] = {"ecosystem": "plain", "package": package,
+                                                              "version": version_text(tuple(value) if isinstance(value, (tuple, list)) else parse_version(value))}
+                dep["packages"] = normalized
+        for adv in state.get("advisories", {}).values():
+            adv.setdefault("ecosystem", "plain")
+            for rng in adv.get("ranges", []):
+                if isinstance(rng.get("introduced"), (tuple, list)):
+                    rng["introduced"] = version_text(tuple(rng["introduced"]))
+                if isinstance(rng.get("fixed"), (tuple, list)):
+                    rng["fixed"] = version_text(tuple(rng["fixed"]))
+        for exposure in state.get("exposures", {}).values():
+            exposure.setdefault("ecosystem", "plain")
+            if isinstance(exposure.get("version"), (tuple, list)):
+                exposure["version"] = version_text(tuple(exposure["version"]))
+
     def load(self) -> None:
         with self.lock:
             if not self.path.exists():
@@ -200,41 +238,8 @@ class Store:
             except Exception:
                 # An interrupted first write should not make a fresh service unusable.
                 self.state = self.empty_state()
-            self.state.setdefault("exposure_history", [])
-            self.state.setdefault("yanks", {})
-            self.state.setdefault("freezes", {})
-            # JSON has no tuples; normalize the version-bearing fields after restart.
-            for releases in self.state.get("releases", {}).values():
-                if not isinstance(releases, dict):
-                    continue
-                for text, version in list(releases.items()):
-                    if isinstance(version, dict):
-                        version.setdefault("version", text)
-                        version.setdefault("yanked", False)
-                    else:
-                        releases[text] = {"version": text, "day": 0, "yanked": False}
-            for dep in self.state.get("deployments", {}).values():
-                packages = dep.get("packages", {})
-                if isinstance(packages, dict):
-                    normalized = {}
-                    for package, value in packages.items():
-                        if isinstance(value, dict):
-                            normalized[package] = value
-                        else:
-                            normalized["plain\x00" + package] = {"ecosystem": "plain", "package": package,
-                                                                  "version": version_text(tuple(value) if isinstance(value, (tuple, list)) else parse_version(value))}
-                    dep["packages"] = normalized
-            for adv in self.state.get("advisories", {}).values():
-                adv.setdefault("ecosystem", "plain")
-                for rng in adv.get("ranges", []):
-                    if isinstance(rng.get("introduced"), (tuple, list)):
-                        rng["introduced"] = version_text(tuple(rng["introduced"]))
-                    if isinstance(rng.get("fixed"), (tuple, list)):
-                        rng["fixed"] = version_text(tuple(rng["fixed"]))
-            for exposure in self.state.get("exposures", {}).values():
-                exposure.setdefault("ecosystem", "plain")
-                if isinstance(exposure.get("version"), (tuple, list)):
-                    exposure["version"] = version_text(tuple(exposure["version"]))
+            # JSON has no tuples; normalize version-bearing fields after restart.
+            self._normalize_state(self.state)
 
     def save(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -541,8 +546,7 @@ class ExposureService:
         if not isinstance(candidate["teams"], dict) or not isinstance(candidate["deployments"], dict):
             fail(422, "validation_failed", "invalid export document")
         normalized = copy.deepcopy(candidate)
-        normalized.setdefault("yanks", {})
-        normalized.setdefault("freezes", {})
+        self.store._normalize_state(normalized)
         self.store.state = normalized
         return 204, None
 
