@@ -245,8 +245,10 @@
 
           const packageCell = document.createElement("div");
           packageCell.className = "package";
-          packageCell.dataset.testid = `exposure-${key}-package`;
-          packageCell.append(text(packageName));
+          const packageLabel = document.createElement("span");
+          packageLabel.dataset.testid = `exposure-${key}-package`;
+          packageLabel.append(text(packageName));
+          packageCell.append(packageLabel);
           const deployment = document.createElement("small");
           deployment.className = "deployment";
           deployment.textContent = exposure.deployment_id;
