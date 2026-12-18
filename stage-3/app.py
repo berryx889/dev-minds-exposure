@@ -26,7 +26,9 @@ try:
                           deployment_frozen, parse_version as domain_parse_version,
                           compare_versions as domain_compare_versions,
                           summarize_exposures as domain_summarize_exposures,
-                          version_text as domain_version_text)
+                          version_text as domain_version_text,
+                          exposure_record as domain_exposure_record,
+                          reconstruct_deployment_as_of as domain_deployment_as_of)
 except ImportError:  # pragma: no cover - allows running app.py from its own directory
     from stage_1 import api_contract as contract  # type: ignore
     from stage_1.api_contract import parse_json_body as contract_parse_json_body  # type: ignore
@@ -37,6 +39,8 @@ except ImportError:  # pragma: no cover - allows running app.py from its own dir
     domain_parse_version = None  # type: ignore
     domain_summarize_exposures = None  # type: ignore
     domain_version_text = None  # type: ignore
+    domain_exposure_record = None  # type: ignore
+    domain_deployment_as_of = None  # type: ignore
 
 
 ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
@@ -182,6 +186,7 @@ class Store:
             "releases": {}, "advisories": {}, "exposures": {}, "exposure_history": [], "plans": {},
             "yanks": {}, "freezes": {},
             "changes": {}, "scans": {}, "idempotency": {}, "highest_day": 0,
+            "as_of_floor": 0,
             "feed_token": None, "scanner_token": None, "ops_token": None,
         }
 
@@ -191,6 +196,7 @@ class Store:
         state.setdefault("exposure_history", [])
         state.setdefault("yanks", {})
         state.setdefault("freezes", {})
+        state.setdefault("as_of_floor", 0)
         for releases in state.get("releases", {}).values():
             if not isinstance(releases, dict):
                 continue
@@ -198,8 +204,9 @@ class Store:
                 if isinstance(version, dict):
                     version.setdefault("version", text)
                     version.setdefault("yanked", False)
+                    version.setdefault("requires", [])
                 else:
-                    releases[text] = {"version": text, "day": 0, "yanked": False}
+                    releases[text] = {"version": text, "day": 0, "yanked": False, "requires": []}
         for dep in state.get("deployments", {}).values():
             packages = dep.get("packages", {})
             if isinstance(packages, dict):
@@ -220,6 +227,8 @@ class Store:
                     rng["fixed"] = version_text(tuple(rng["fixed"]))
         for exposure in state.get("exposures", {}).values():
             exposure.setdefault("ecosystem", "plain")
+            exposure.setdefault("via", [])
+            exposure.setdefault("history", [])
             if isinstance(exposure.get("version"), (tuple, list)):
                 exposure["version"] = version_text(tuple(exposure["version"]))
 
@@ -229,7 +238,7 @@ class Store:
                 return
             try:
                 data = json.loads(self.path.read_text())
-                if not isinstance(data, dict) or data.get("format") not in {"exposure-stage-1", "exposure-stage-2"}:
+                if not isinstance(data, dict) or data.get("format") not in {"exposure-stage-1", "exposure-stage-2", "exposure-stage-3"}:
                     raise ValueError("bad state")
                 state = data.get("state")
                 if not isinstance(state, dict):
@@ -243,7 +252,7 @@ class Store:
 
     def save(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        payload = {"format": "exposure-stage-2", "version": 2, "state": jsonable_state(self.state)}
+        payload = {"format": "exposure-stage-3", "version": 3, "state": jsonable_state(self.state)}
         fd, tmp = tempfile.mkstemp(prefix=".exposure-", dir=str(self.path.parent))
         try:
             with os.fdopen(fd, "w") as stream:
@@ -449,9 +458,10 @@ class ExposureService:
             for text, record in versions.items():
                 if isinstance(record, dict):
                     result.append({"ecosystem": ecosystem, "package": package, "version": record.get("version", text),
-                                   "day": record.get("day", 0), "yanked": record.get("yanked", False)})
+                                   "day": record.get("day", 0), "yanked": record.get("yanked", False),
+                                   "requires": copy.deepcopy(record.get("requires", []))})
                 else:
-                    result.append({"ecosystem": ecosystem, "package": package, "version": text, "day": 0, "yanked": False})
+                    result.append({"ecosystem": ecosystem, "package": package, "version": text, "day": 0, "yanked": False, "requires": []})
         return result
 
     def package_records(self, dep: dict[str, Any]) -> list[dict[str, Any]]:
@@ -520,7 +530,7 @@ class ExposureService:
     def export(self) -> dict[str, Any]:
         with self.store.lock:
             state = jsonable_state(self.store.state)
-            return {"format": "exposure-stage-2", "version": 2, "state": state,
+            return {"format": "exposure-stage-3", "version": 3, "state": state,
                     "checksum": state_checksum(state),
                     "signature": self.store.export_signature(state)}
 
@@ -529,16 +539,17 @@ class ExposureService:
                 body.get("format") not in {"exposure-stage-1", "exposure-stage-2"} or
                 (body.get("format") == "exposure-stage-1" and body.get("version") != 1) or
                 (body.get("format") == "exposure-stage-2" and body.get("version") != 2) or
+                (body.get("format") == "exposure-stage-3" and body.get("version") != 3) or
                 not isinstance(body.get("state"), dict) or
                 body.get("checksum") != state_checksum(body["state"])):
             fail(422, "validation_failed", "invalid export document")
-        if (body.get("format") == "exposure-stage-2" and
+        if (body.get("format") in {"exposure-stage-2", "exposure-stage-3"} and
                 not isinstance(body.get("signature"), str) or
                 body.get("format") == "exposure-stage-2" and not hmac.compare_digest(body["signature"], self.store.export_signature(body["state"]))):
             fail(422, "validation_failed", "invalid export document")
         candidate = body["state"]
         required = set(self.store.empty_state())
-        if not required - {"yanks", "freezes"} <= set(candidate) or set(candidate) - required:
+        if not required - {"yanks", "freezes", "as_of_floor"} <= set(candidate) or set(candidate) - required - {"as_of_floor"}:
             fail(422, "validation_failed", "invalid export document")
         # The magic/shape check and these basic invariants prevent foreign state from being adopted.
         if not isinstance(candidate["highest_day"], int) or candidate["highest_day"] < 0:
@@ -547,15 +558,18 @@ class ExposureService:
             fail(422, "validation_failed", "invalid export document")
         normalized = copy.deepcopy(candidate)
         self.store._normalize_state(normalized)
+        if body.get("format") == "exposure-stage-2":
+            normalized["as_of_floor"] = normalized["highest_day"]
         self.store.state = normalized
         return 204, None
 
     # ---------- domain operations ----------
-    def deployment_view(self, dep: dict[str, Any]) -> dict[str, Any]:
+    def deployment_view(self, dep: dict[str, Any], as_of: int | None = None) -> dict[str, Any]:
+        shown = self.deployment_at(dep, as_of) if as_of is not None else dep
         return {"deployment_id": dep["deployment_id"], "team_id": dep["team_id"],
-                "criticality": dep["criticality"], "windows": list(dep["windows"]),
-                "packages": self.package_records(dep),
-                "last_scan_day": dep["last_scan_day"]}
+                "criticality": shown["criticality"], "windows": list(shown["windows"]),
+                "packages": shown["packages"] if as_of is not None else self.package_records(dep),
+                "last_scan_day": shown["last_scan_day"]}
 
     def advisory_view(self, advisory: dict[str, Any]) -> dict[str, Any]:
         return {"advisory_id": advisory["advisory_id"], "ecosystem": advisory.get("ecosystem", "plain"), "package": advisory["package"],
@@ -578,6 +592,14 @@ class ExposureService:
         return value is not None and any(contract.version_in_range(value["version"], rng, ecosystem=ecosystem) for rng in advisory["ranges"])
 
     def logic_deployment(self, dep: dict[str, Any]) -> dict[str, Any]:
+        scans = []
+        for scan in self.store.state.get("scans", {}).get(dep["deployment_id"], []):
+            scan = copy.deepcopy(scan)
+            packages = scan.get("packages", [])
+            if isinstance(packages, dict):
+                packages = list(packages.values())
+            scan["packages"] = packages
+            scans.append(scan)
         return {
             "deployment_id": dep["deployment_id"],
             "criticality": dep["criticality"],
@@ -589,6 +611,7 @@ class ExposureService:
                 for item in dep["metadata_history"][1:]
             ],
             "packages": self.package_records(dep),
+            "scans": scans,
         }
 
     def logic_advisories(self) -> dict[str, Any]:
@@ -605,6 +628,53 @@ class ExposureService:
     def logic_releases(self) -> list[dict[str, Any]]:
         return self.release_records()
 
+    def query_day(self, query: dict[str, Any]) -> int:
+        day = query.get("as_of", self.store.state["highest_day"])
+        if day < self.store.state.get("as_of_floor", 0) or day > self.store.state["highest_day"]:
+            fail(422, "validation_failed", "as_of is outside the accepted day range")
+        return day
+
+    def deployment_at(self, dep: dict[str, Any], day: int) -> dict[str, Any]:
+        logic = self.logic_deployment(dep)
+        if domain_deployment_as_of is not None:
+            return domain_deployment_as_of(logic, day)
+        return {"deployment_id": dep["deployment_id"], "team_id": dep["team_id"],
+                "criticality": self.criticality_at(dep, day), "windows": list(dep["windows"]),
+                "packages": self.package_records(dep), "last_scan_day": dep.get("last_scan_day")}
+
+    def historical_exposures(self, day: int) -> list[dict[str, Any]]:
+        """Replay observable scan/advisory/release events through ``day``."""
+        events: set[int] = set()
+        for dep_id, scans in self.store.state.get("scans", {}).items():
+            for scan in scans if isinstance(scans, list) else ():
+                if is_int(scan.get("day")) and scan["day"] <= day:
+                    events.add(scan["day"])
+        for advisory in self.store.state["advisories"].values():
+            if is_int(advisory.get("published_day")) and advisory["published_day"] <= day:
+                events.add(advisory["published_day"])
+        for release in self.logic_releases():
+            if is_int(release.get("day")) and release["day"] <= day:
+                events.add(release["day"])
+        for exposure in self.store.state.get("exposures", {}).values():
+            if is_int(exposure.get("opened_day")) and exposure["opened_day"] <= day:
+                events.add(exposure["opened_day"])
+        if not events:
+            return []
+        current: dict[Any, Any] = {}
+        releases = self.logic_releases()
+        for event_day in sorted(events):
+            deployments = {dep_id: self.deployment_at(dep, event_day)
+                           for dep_id, dep in self.store.state["deployments"].items()}
+            advisories = {adv_id: adv for adv_id, adv in self.store.state["advisories"].items()
+                          if adv.get("published_day", 0) <= event_day}
+            transition = contract_transition_exposures(current, deployments, advisories, event_day, releases)
+            current = transition.open_exposures
+        result = []
+        for exposure in current.values():
+            value = exposure.as_dict(day=day, advisory=self.store.state["advisories"][exposure.advisory_id])
+            result.append(value)
+        return sorted(result, key=lambda item: (item["deployment_id"], item["advisory_id"]))
+
     def sync_exposures(self, day: int, deployment_ids: set[str] | None = None) -> None:
         deps = self.store.state["deployments"]
         selected = deployment_ids or set(deps)
@@ -619,13 +689,13 @@ class ExposureService:
             for key, exposure in self.store.state["exposures"].items()
             if exposure["deployment_id"] in selected
         }
-        transition = contract_transition_exposures(current, selected_deps, advisories, day)
+        transition = contract_transition_exposures(current, selected_deps, advisories, day, self.logic_releases())
         for closed in transition.closed_exposures:
             record = {
                 "deployment_id": closed.deployment_id, "advisory_id": closed.advisory_id,
                 "ecosystem": closed.ecosystem, "package": closed.package, "version": closed.version,
                 "opened_day": closed.opened_day, "fix_by": closed.fix_by,
-                "closed_day": closed.closed_day,
+                "closed_day": closed.closed_day, "via": list(closed.via),
             }
             self.store.state["exposure_history"].append(record)
             self.store.state["exposures"].pop(closed.deployment_id + "\x00" + closed.advisory_id, None)
@@ -634,7 +704,7 @@ class ExposureService:
                 "deployment_id": exposure.deployment_id, "advisory_id": exposure.advisory_id,
                 "ecosystem": exposure.ecosystem, "package": exposure.package, "version": exposure.version,
                 "opened_day": exposure.opened_day, "fix_by": exposure.fix_by,
-                "closed_day": None,
+                "closed_day": None, "via": list(exposure.via), "history": [],
             }
 
     @staticmethod
@@ -644,12 +714,15 @@ class ExposureService:
         if severity >= 40: return 90
         return 180
 
-    def exposure_view(self, exposure: dict[str, Any], day: int) -> dict[str, Any]:
+    def exposure_view(self, exposure: dict[str, Any], day: int, deployment: dict[str, Any] | None = None) -> dict[str, Any]:
         adv = self.store.state["advisories"][exposure["advisory_id"]]
-        exploited = adv["exploited_day"] is not None
+        exploited = adv["exploited_day"] is not None and adv["exploited_day"] <= day
+        via = exposure.get("via", [])
+        if deployment is not None and domain_exposure_record is not None:
+            via = domain_exposure_record(exposure, adv, day, deployment, self.logic_releases()).get("via", via)
         return {"deployment_id": exposure["deployment_id"], "advisory_id": exposure["advisory_id"],
                 "ecosystem": exposure.get("ecosystem", "plain"), "package": exposure["package"], "version": exposure["version"],
-                "opened_day": exposure["opened_day"], "fix_by": exposure["fix_by"],
+                "via": list(via), "opened_day": exposure["opened_day"], "fix_by": exposure["fix_by"],
                 "exploited": exploited, "overdue": day > exposure["fix_by"]}
 
     def risk_weight(self, exposure: dict[str, Any], day: int) -> int:
@@ -695,18 +768,19 @@ class ExposureService:
         # Path identities are checked after authentication/permission, before body fields.
         if path == "/releases":
             role, _, caller = self.authorize(token, {"feed"})
-            fields(body, {"package", "version", "day"}, {"ecosystem", "package", "version", "day"})
+            fields(body, {"package", "version", "day"}, {"ecosystem", "package", "version", "day", "requires"})
             ecosystem = self.ecosystem(body.get("ecosystem", "plain"))
             package, version, day = valid_package(body["package"]), body["version"], valid_day(body["day"])
+            requires = copy.deepcopy(body.get("requires", []))
             key = self.idempotency_key(headers)
             def action():
                 self.check_day(day)
                 package_releases = self.store.state["releases"].setdefault(self.package_key(ecosystem, package), {})
                 if any(domain_compare_versions(version, text, ecosystem) == 0 for text in package_releases):
                     fail(409, "already_released", "release already exists")
-                package_releases[version] = {"version": version, "day": day, "yanked": False}
+                package_releases[version] = {"version": version, "day": day, "yanked": False, "requires": copy.deepcopy(requires)}
                 self.accept_day(day)
-                return 201, contract.release_response(package, version, day, ecosystem=ecosystem)
+                return 201, contract.release_response(package, version, day, ecosystem=ecosystem, requires=requires)
             return self.mutation(caller, key, path, body, action)
 
         if path == "/yanks":
@@ -932,10 +1006,12 @@ class ExposureService:
             return 200, None
         if path == "/summary":
             self.authorize(token, {"ops"})
-            day = self.store.state["highest_day"]
-            exposures = list(self.store.state["exposures"].values())
+            day = self.query_day(query)
+            exposures = self.historical_exposures(day) if "as_of" in query else list(self.store.state["exposures"].values())
+            deployments = {dep_id: self.deployment_at(dep, day) if "as_of" in query else self.logic_deployment(dep)
+                           for dep_id, dep in self.store.state["deployments"].items()}
             summary = domain_summarize_exposures(exposures,
-                {dep_id: self.logic_deployment(dep) for dep_id, dep in self.store.state["deployments"].items()},
+                deployments,
                 self.logic_advisories(), day) if domain_summarize_exposures else {
                     "day": day, "open_exposures": len(exposures), "overdue": sum(day > e["fix_by"] for e in exposures),
                     "exploited_open": sum(self.store.state["advisories"][e["advisory_id"]]["exploited_day"] is not None for e in exposures),
@@ -960,8 +1036,10 @@ class ExposureService:
                 parts = after.split("/")
                 if len(parts) != 2 or not ID_RE.fullmatch(parts[0]) or not ID_RE.fullmatch(parts[1]):
                     fail(422, "validation_failed", "invalid after cursor")
-            items = []
-            for exposure in self.store.state["exposures"].values():
+            day = self.query_day(query)
+            items = self.historical_exposures(day) if "as_of" in query else list(self.store.state["exposures"].values())
+            filtered = []
+            for exposure in items:
                 dep_id, adv_id = exposure["deployment_id"], exposure["advisory_id"]
                 if role == "team" and self.store.state["deployments"][dep_id]["team_id"] != team_id:
                     continue
@@ -971,12 +1049,12 @@ class ExposureService:
                     continue
                 if after is not None and (dep_id, adv_id) <= tuple(after.split("/")):
                     continue
-                items.append(exposure)
-            items.sort(key=lambda e: (e["deployment_id"], e["advisory_id"]))
-            selected = items[:limit]
+                filtered.append(exposure)
+            filtered.sort(key=lambda e: (e["deployment_id"], e["advisory_id"]))
+            selected = filtered[:limit]
             return 200, contract.exposures_response(
-                [self.exposure_view(e, self.store.state["highest_day"]) for e in selected],
-                len(items) > limit,
+                [e if "as_of" in query else self.exposure_view(e, day, self.logic_deployment(self.store.state["deployments"][e["deployment_id"]])) for e in selected],
+                len(filtered) > limit,
             )
         m = re.fullmatch(r"/advisories/([^/]+)", path)
         if m:
@@ -991,7 +1069,7 @@ class ExposureService:
             role, team_id, _ = self.authorize(token, {"team", "ops"})
             dep_id = valid_id(m.group(1))
             dep = self.check_route_deployment(dep_id, role, team_id)
-            return 200, contract.deployment_response(self.deployment_view(dep))
+            return 200, contract.deployment_response(self.deployment_view(dep, self.query_day(query) if "as_of" in query else None))
         fail(404, "not_found", "route not found")
 
 

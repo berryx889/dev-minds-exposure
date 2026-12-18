@@ -285,6 +285,29 @@ def validate_range(value: Any, *, field: str = "range", ecosystem: str = "plain"
     return {"introduced": introduced, "fixed": fixed}
 
 
+def validate_requires(value: Any, *, package: str, ecosystem: str = "plain") -> list[dict[str, Any]]:
+    """Validate a release's bounded list of same-ecosystem dependencies."""
+    if value is None:
+        return []
+    if not isinstance(value, list) or len(value) > 10:
+        _fail("requires must contain at most 10 items")
+    result: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for index, item in enumerate(value):
+        item = _object(item, name=f"requires[{index}]")
+        _exact_fields(item, {"package", "range"}, name=f"requires[{index}]")
+        _required(item, {"package", "range"}, name=f"requires[{index}]")
+        required_package = validate_package(item["package"], field=f"requires[{index}].package")
+        if required_package == package:
+            _fail("a release cannot require itself")
+        if required_package in seen:
+            _fail("a release cannot require a package more than once")
+        seen.add(required_package)
+        result.append({"package": required_package,
+                       "range": validate_range(item["range"], field=f"requires[{index}].range", ecosystem=ecosystem)})
+    return result
+
+
 def version_in_range(version: str, version_range: Mapping[str, str | None], *, ecosystem: str = "plain") -> bool:
     """Return whether a version is in a validated half-open range."""
     current = parse_version(version, ecosystem=ecosystem)
@@ -435,12 +458,12 @@ _ROUTES: tuple[tuple[str, str, frozenset[str], str, str, bool, bool], ...] = (
     ("POST", "/advisories/{advisory_id}/exploited", frozenset({"feed"}), "day", "none", True, False),
     ("GET", "/advisories/{advisory_id}", frozenset({"ops"}), "none", "none", False, False),
     ("POST", "/deployments/{deployment_id}/scans", frozenset({"scanner"}), "scan", "none", True, False),
-    ("GET", "/deployments/{deployment_id}", frozenset({"team", "ops"}), "none", "none", False, False),
+    ("GET", "/deployments/{deployment_id}", frozenset({"team", "ops"}), "none", "history", False, False),
     ("POST", "/deployments/{deployment_id}/changes", frozenset({"ops"}), "change", "none", True, False),
     ("POST", "/freezes", frozenset({"team", "ops"}), "freeze", "none", True, False),
     ("GET", "/exposures", frozenset({"team", "ops"}), "none", "exposures", False, False),
     ("POST", "/plans", frozenset({"ops"}), "plan", "none", True, False),
-    ("GET", "/summary", frozenset({"ops"}), "none", "none", False, False),
+    ("GET", "/summary", frozenset({"ops"}), "none", "history", False, False),
     ("GET", "/dashboard", frozenset(), "none", "none", False, True),
 )
 
@@ -567,12 +590,13 @@ def _validate_body(kind: str, body: Any) -> Any:
         validate_day(value["day"])
         return value
     if kind == "release":
-        _exact_fields(value, {"ecosystem", "package", "version", "day"})
+        _exact_fields(value, {"ecosystem", "package", "version", "day", "requires"})
         _required(value, {"package", "version", "day"})
         ecosystem = validate_ecosystem(value.get("ecosystem", "plain"))
-        validate_package(value["package"])
+        package = validate_package(value["package"])
         validate_version(value["version"], ecosystem=ecosystem)
         validate_day(value["day"])
+        value["requires"] = validate_requires(value.get("requires"), package=package, ecosystem=ecosystem)
         value["ecosystem"] = ecosystem
         return value
     if kind == "yank":
@@ -646,9 +670,12 @@ def _validate_query(kind: str, query: Mapping[str, Any]) -> dict[str, Any]:
         if query:
             _fail("query parameters are not allowed")
         return {}
-    if kind != "exposures":
+    allowed = {"as_of"}
+    if kind == "exposures":
+        allowed |= {"deployment_id", "limit", "after", "ecosystem"}
+    elif kind != "history":
         _fail(f"unsupported contract query kind {kind!r}")
-    _exact_fields(query, {"deployment_id", "limit", "after", "ecosystem"}, name="query")
+    _exact_fields(query, allowed, name="query")
     if "deployment_id" in query:
         validate_id(query["deployment_id"], field="deployment_id")
     if "limit" in query:
@@ -667,6 +694,13 @@ def _validate_query(kind: str, query: Mapping[str, Any]) -> dict[str, Any]:
         validate_id(right, field="after.advisory_id")
     if "ecosystem" in query:
         query["ecosystem"] = validate_ecosystem(query["ecosystem"], field="query.ecosystem")
+    if "as_of" in query:
+        raw = query["as_of"]
+        if isinstance(raw, str) and re.fullmatch(r"[0-9]+", raw):
+            raw = int(raw)
+        if not _is_int(raw) or raw < 0:
+            _fail("as_of must be a non-negative integer")
+        query["as_of"] = raw
     return query
 
 
@@ -730,9 +764,10 @@ def error_response(error: ContractError) -> tuple[int, dict[str, dict[str, str]]
     return error.status, error.envelope()
 
 
-def release_response(package: str, version: str, day: int, *, ecosystem: str = "plain") -> dict[str, Any]:
+def release_response(package: str, version: str, day: int, *, ecosystem: str = "plain", requires: Any = None) -> dict[str, Any]:
     ecosystem = validate_ecosystem(ecosystem)
-    return {"release": {"ecosystem": ecosystem, "package": validate_package(package), "version": validate_version(version, ecosystem=ecosystem), "day": validate_day(day)}}
+    package = validate_package(package)
+    return {"release": {"ecosystem": ecosystem, "package": package, "version": validate_version(version, ecosystem=ecosystem), "day": validate_day(day), "requires": validate_requires(requires, package=package, ecosystem=ecosystem)}}
 
 
 def token_response(team_id: str | None, day: int) -> dict[str, Any]:
@@ -777,7 +812,7 @@ def deployment_response(deployment: Mapping[str, Any]) -> dict[str, Any]:
 
 def exposure_response(exposure: Mapping[str, Any]) -> dict[str, Any]:
     value = _object(dict(exposure), name="exposure")
-    allowed = {"deployment_id", "advisory_id", "ecosystem", "package", "version", "opened_day", "fix_by", "exploited", "overdue"}
+    allowed = {"deployment_id", "advisory_id", "ecosystem", "package", "version", "via", "opened_day", "fix_by", "exploited", "overdue"}
     _exact_fields(value, allowed, name="exposure")
     _required(value, allowed, name="exposure")
     validate_id(value["deployment_id"], field="deployment_id")
@@ -786,6 +821,8 @@ def exposure_response(exposure: Mapping[str, Any]) -> dict[str, Any]:
     validate_package(value["package"])
     validate_version(value["version"], ecosystem=ecosystem)
     value["ecosystem"] = ecosystem
+    if not isinstance(value["via"], list) or any(not isinstance(item, str) for item in value["via"]):
+        _fail("exposure.via must be a list of package names")
     validate_day(value["opened_day"], field="opened_day")
     validate_day(value["fix_by"], field="fix_by")
     if not isinstance(value["exploited"], bool) or not isinstance(value["overdue"], bool):
@@ -840,5 +877,5 @@ __all__ = [
     "validate_authorization", "validate_id", "validate_idempotency_key", "validate_package",
     "unauthenticated", "validate_criticality", "validate_day", "validate_likelihood", "validate_range", "validate_request",
     "validate_severity", "validate_slots", "validate_token", "validate_version", "validate_windows",
-    "version_in_range", "token_response", "validation", "not_found", "forbidden",
+    "version_in_range", "token_response", "validation", "not_found", "forbidden", "validate_requires",
 ]
