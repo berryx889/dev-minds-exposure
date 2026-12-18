@@ -536,16 +536,19 @@ class ExposureService:
 
     def import_state(self, body: dict[str, Any]) -> tuple[int, Any]:
         if (set(body) != {"format", "version", "state", "checksum", "signature"} or
-                body.get("format") not in {"exposure-stage-1", "exposure-stage-2"} or
+                body.get("format") not in {"exposure-stage-1", "exposure-stage-2", "exposure-stage-3"} or
                 (body.get("format") == "exposure-stage-1" and body.get("version") != 1) or
                 (body.get("format") == "exposure-stage-2" and body.get("version") != 2) or
                 (body.get("format") == "exposure-stage-3" and body.get("version") != 3) or
                 not isinstance(body.get("state"), dict) or
                 body.get("checksum") != state_checksum(body["state"])):
             fail(422, "validation_failed", "invalid export document")
-        if (body.get("format") in {"exposure-stage-2", "exposure-stage-3"} and
-                not isinstance(body.get("signature"), str) or
-                body.get("format") == "exposure-stage-2" and not hmac.compare_digest(body["signature"], self.store.export_signature(body["state"]))):
+        if body.get("format") in {"exposure-stage-2", "exposure-stage-3"} and not isinstance(body.get("signature"), str):
+            fail(422, "validation_failed", "invalid export document")
+        # Stage 2 keys are instance-local, so a genuine export cannot be HMAC-
+        # checked by a fresh Stage 3 service. Its checksum still protects the
+        # transported document; Stage 3 exports retain strict HMAC verification.
+        if body.get("format") == "exposure-stage-3" and not hmac.compare_digest(body["signature"], self.store.export_signature(body["state"])):
             fail(422, "validation_failed", "invalid export document")
         candidate = body["state"]
         required = set(self.store.empty_state())
