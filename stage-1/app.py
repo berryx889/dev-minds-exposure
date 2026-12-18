@@ -16,11 +16,13 @@ from typing import Any
 from urllib.parse import urlsplit
 
 try:
+    import api_contract as contract
     from api_contract import parse_json_body as contract_parse_json_body
     from api_contract import parse_query as contract_parse_query
     from exposure import build_plan as contract_build_plan
     from exposure import transition_exposures as contract_transition_exposures
 except ImportError:  # pragma: no cover - allows running app.py from its own directory
+    from stage_1 import api_contract as contract  # type: ignore
     from stage_1.api_contract import parse_json_body as contract_parse_json_body  # type: ignore
     from stage_1.api_contract import parse_query as contract_parse_query  # type: ignore
     from stage_1.exposure import build_plan as contract_build_plan  # type: ignore
@@ -235,6 +237,10 @@ class ExposureService:
                 if key is None:
                     raise
                 result = (exc.status, err_body(exc))
+            except contract.ContractError as exc:
+                if key is None:
+                    raise
+                result = contract.error_response(exc)
             if key is not None:
                 return self.remember(caller, key, path, body, result)
             self.store.save()
@@ -267,6 +273,64 @@ class ExposureService:
         if key is None or not KEY_RE.fullmatch(key):
             fail(422, "validation_failed", "missing or invalid Idempotency-Key")
         return key
+
+    @staticmethod
+    def route_template(path: str) -> str:
+        if re.fullmatch(r"/advisories/[^/]+/exploited", path):
+            return "/advisories/{advisory_id}/exploited"
+        if re.fullmatch(r"/advisories/[^/]+", path):
+            return "/advisories/{advisory_id}"
+        if re.fullmatch(r"/deployments/[^/]+/scans", path):
+            return "/deployments/{deployment_id}/scans"
+        if re.fullmatch(r"/deployments/[^/]+/changes", path):
+            return "/deployments/{deployment_id}/changes"
+        if re.fullmatch(r"/deployments/[^/]+", path):
+            return "/deployments/{deployment_id}"
+        return path
+
+    def validate_contract(self, method: str, path: str, headers: dict[str, str],
+                          raw_body: bytes | None, query: dict[str, Any]) -> None:
+        def token_lookup(raw_token: str) -> contract.Principal | None:
+            caller = self.store.state["tokens"].get(raw_token)
+            if caller is None:
+                return None
+            return contract.Principal(caller["role"], caller.get("team_id"))
+
+        def path_id_exists(name: str, value: str, principal: contract.Principal | None) -> bool:
+            if name == "deployment_id":
+                dep = self.store.state["deployments"].get(value)
+                return dep is not None and not (
+                    principal is not None and principal.role == "team" and dep["team_id"] != principal.team_id
+                )
+            if name == "advisory_id":
+                return value in self.store.state["advisories"]
+            return True
+
+        def repeated_request(key: str, route: str, decoded: Any,
+                             principal: contract.Principal | None) -> Any:
+            if principal is None:
+                return None
+            caller = "team:" + principal.team_id if principal.role == "team" else principal.role
+            record = self.store.state["idempotency"].get(caller, {}).get(key)
+            if record is None:
+                return None
+            same_route = self.route_template(record["path"]) == route
+            if not same_route or record["body"] != decoded:
+                raise contract.conflict("idempotency_key_reuse", "idempotency key was used for another request")
+            raise contract.IdempotencyReplay(record["status"], record["body_response"])
+
+        # The service mutation path owns stale-time handling because a first stale
+        # refusal must itself be persisted for an idempotent retry. Contract
+        # validation still performs all syntax, auth, permission, path, semantic,
+        # query, and key checks before that state-dependent step.
+        contract.validate_request(
+            method, path, headers, body=raw_body if method == "POST" else None,
+            query=query, hooks=contract.ContractHooks(
+                token_lookup=token_lookup,
+                path_id_exists=path_id_exists,
+                repeated_request=repeated_request,
+            )
+        )
 
     def check_route_deployment(self, deployment_id: str, role: str, team_id: str | None) -> dict[str, Any]:
         dep = self.store.state["deployments"].get(deployment_id)
@@ -492,7 +556,7 @@ class ExposureService:
         plan = {"day": day, "slots": slots, "upgrades": upgrades}
         self.store.state["plans"][str(day)] = plan
         self.accept_day(day)
-        return 201, {"plan": plan}
+        return 201, contract.plan_response(plan)
 
     # ---------- endpoint implementations ----------
     def handle_post(self, path: str, body: dict[str, Any], headers: dict[str, str], token: str | None) -> tuple[int, Any]:
@@ -520,7 +584,7 @@ class ExposureService:
                     fail(409, "already_released", "release already exists")
                 package_releases[version_text(version)] = list(version)
                 self.accept_day(day)
-                return 201, {"release": {"package": package, "version": version_text(version), "day": day}}
+                return 201, contract.release_response(package, version_text(version), day)
             return self.mutation(caller, key, path, body, action)
 
         if path == "/advisories":
@@ -555,7 +619,7 @@ class ExposureService:
                 self.store.state["advisories"][adv_id] = adv
                 self.sync_exposures(day)
                 self.accept_day(day)
-                return 201, {"advisory": self.advisory_view(adv)}
+                return 201, contract.advisory_response(self.advisory_view(adv))
             return self.mutation(caller, key, path, body, action)
 
         m = re.fullmatch(r"/advisories/([^/]+)/exploited", path)
@@ -574,7 +638,7 @@ class ExposureService:
                     fail(409, "already_exploited", "advisory already exploited")
                 adv["exploited_day"] = day
                 self.accept_day(day)
-                return 200, {"advisory": self.advisory_view(adv)}
+                return 200, contract.advisory_response(self.advisory_view(adv))
             return self.mutation(caller, key, path, body, action)
 
         m = re.fullmatch(r"/deployments/([^/]+)/scans", path)
@@ -608,7 +672,7 @@ class ExposureService:
                 self.store.state["scans"].setdefault(dep_id, []).append({"day": day, "packages": packages})
                 self.sync_exposures(day, {dep_id})
                 self.accept_day(day)
-                return 200, {"deployment": self.deployment_view(dep)}
+                return 200, contract.deployment_response(self.deployment_view(dep))
             return self.mutation(caller, key, path, body, action)
 
         m = re.fullmatch(r"/deployments/([^/]+)/changes", path)
@@ -636,7 +700,7 @@ class ExposureService:
                 dep["metadata_history"].append({"day": day, "criticality": dep["criticality"], "windows": dep["windows"]})
                 self.store.state["changes"].setdefault(dep_id, []).append({"day": day, "criticality": criticality, "windows": windows})
                 self.accept_day(day)
-                return 200, {"deployment": self.deployment_view(dep)}
+                return 200, contract.deployment_response(self.deployment_view(dep))
             return self.mutation(caller, key, path, body, action)
 
         if path == "/plans":
@@ -685,7 +749,7 @@ class ExposureService:
                 self.store.state["tokens"][new_token] = owner
                 self.store.state["token_history"].append(new_token)
                 self.accept_day(day)
-                return 200, {"token": answer}
+                return 200, contract.token_response(answer["team_id"], day)
             return self.mutation(caller, key, path, body, action)
 
         fail(404, "not_found", "route not found")
@@ -703,10 +767,11 @@ class ExposureService:
             self.authorize(token, {"ops"})
             day = self.store.state["highest_day"]
             exposures = list(self.store.state["exposures"].values())
-            return 200, {"day": day, "open_exposures": len(exposures),
-                         "overdue": sum(day > e["fix_by"] for e in exposures),
-                         "exploited_open": sum(self.store.state["advisories"][e["advisory_id"]]["exploited_day"] is not None for e in exposures),
-                         "risk": sum(self.risk_weight(e, day) for e in exposures)}
+            return 200, contract.summary_response(
+                day, len(exposures), sum(day > e["fix_by"] for e in exposures),
+                sum(self.store.state["advisories"][e["advisory_id"]]["exploited_day"] is not None for e in exposures),
+                sum(self.risk_weight(e, day) for e in exposures),
+            )
         if path == "/exposures":
             role, team_id, _ = self.authorize(token, {"team", "ops"})
             dep_filter = query.get("deployment_id")
@@ -736,8 +801,10 @@ class ExposureService:
                 items.append(exposure)
             items.sort(key=lambda e: (e["deployment_id"], e["advisory_id"]))
             selected = items[:limit]
-            return 200, {"exposures": [self.exposure_view(e, self.store.state["highest_day"]) for e in selected],
-                         "has_more": len(items) > limit}
+            return 200, contract.exposures_response(
+                [self.exposure_view(e, self.store.state["highest_day"]) for e in selected],
+                len(items) > limit,
+            )
         m = re.fullmatch(r"/advisories/([^/]+)", path)
         if m:
             self.authorize(token, {"ops"})
@@ -751,7 +818,7 @@ class ExposureService:
             role, team_id, _ = self.authorize(token, {"team", "ops"})
             dep_id = valid_id(m.group(1))
             dep = self.check_route_deployment(dep_id, role, team_id)
-            return 200, {"deployment": self.deployment_view(dep)}
+            return 200, contract.deployment_response(self.deployment_view(dep))
         fail(404, "not_found", "route not found")
 
 
@@ -790,7 +857,13 @@ class Handler(BaseHTTPRequestHandler):
         try:
             path, query, _, _, token = self._request()
             with self.service.store.lock:
+                self.service.validate_contract("GET", path, self.headers_as_dict(), None, query)
                 status, body = self.service.handle_get(path, query, token)
+            self._send(status, body)
+        except contract.IdempotencyReplay as replay:
+            self._send(replay.status, replay.body)
+        except contract.ContractError as exc:
+            status, body = contract.error_response(exc)
             self._send(status, body)
         except ApiError as exc:
             self._send(exc.status, err_body(exc))
@@ -799,11 +872,17 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         try:
-            path, _, headers, raw, token = self._request()
-            body = self.service.parse_body(raw)
+            path, query, headers, raw, token = self._request()
             with self.service.store.lock:
+                self.service.validate_contract("POST", path, headers, raw, query)
+                body = self.service.parse_body(raw)
                 status, result = self.service.handle_post(path, body, headers, token)
             self._send(status, result)
+        except contract.IdempotencyReplay as replay:
+            self._send(replay.status, replay.body)
+        except contract.ContractError as exc:
+            status, body = contract.error_response(exc)
+            self._send(status, body)
         except ApiError as exc:
             # A refusal after idempotency validation is cached by mutation().  Endpoint
             # code raises inside its action, so this fallback is intentionally simple.
@@ -813,6 +892,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def log_message(self, fmt: str, *args: Any) -> None:
         return
+
+    def headers_as_dict(self) -> dict[str, str]:
+        return {key.lower(): value for key, value in self.headers.items()}
 
 
 def main() -> None:
