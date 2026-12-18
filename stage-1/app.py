@@ -15,6 +15,15 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
+try:
+    from api_contract import parse_json_body as contract_parse_json_body
+    from exposure import build_plan as contract_build_plan
+    from exposure import transition_exposures as contract_transition_exposures
+except ImportError:  # pragma: no cover - allows running app.py from its own directory
+    from stage_1.api_contract import parse_json_body as contract_parse_json_body  # type: ignore
+    from stage_1.exposure import build_plan as contract_build_plan  # type: ignore
+    from stage_1.exposure import transition_exposures as contract_transition_exposures  # type: ignore
+
 
 ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
@@ -63,6 +72,8 @@ def parse_version(value: Any) -> tuple[int, int, int]:
 
 
 def version_text(version: tuple[int, int, int]) -> str:
+    if isinstance(version, list):
+        version = tuple(version)  # type: ignore[assignment]
     return ".".join(str(x) for x in version)
 
 
@@ -265,7 +276,7 @@ class ExposureService:
 
     def parse_body(self, raw: bytes) -> dict[str, Any]:
         try:
-            return strict_obj(json.loads(raw.decode("utf-8")))
+            return strict_obj(contract_parse_json_body(raw))
         except ApiError:
             raise
         except Exception:
@@ -375,28 +386,68 @@ class ExposureService:
         value = dep["packages"].get(advisory["package"])
         return value is not None and any(in_range(value, rng) for rng in advisory["ranges"])
 
+    @staticmethod
+    def logic_deployment(dep: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "deployment_id": dep["deployment_id"],
+            "criticality": dep["criticality"],
+            "windows": list(dep["windows"]),
+            "initial_criticality": dep["metadata_history"][0]["criticality"],
+            "initial_windows": list(dep["metadata_history"][0]["windows"]),
+            "changes": [
+                {"day": item["day"], "criticality": item["criticality"], "windows": list(item["windows"])}
+                for item in dep["metadata_history"][1:]
+            ],
+            "packages": [{"package": package, "version": version_text(tuple(version))}
+                         for package, version in dep["packages"].items()],
+        }
+
+    def logic_advisories(self) -> dict[str, Any]:
+        return {
+            advisory_id: {
+                "advisory_id": advisory["advisory_id"], "package": advisory["package"],
+                "ranges": [{"introduced": version_text(r["introduced"]) if r["introduced"] else None,
+                            "fixed": version_text(r["fixed"]) if r["fixed"] else None}
+                           for r in advisory["ranges"]],
+                "severity": advisory["severity"], "exploited_day": advisory["exploited_day"],
+            }
+            for advisory_id, advisory in self.store.state["advisories"].items()
+        }
+
+    def logic_releases(self) -> dict[str, list[str]]:
+        return {package: [version_text(tuple(version)) for version in versions.values()]
+                for package, versions in self.store.state["releases"].items()}
+
     def sync_exposures(self, day: int, deployment_ids: set[str] | None = None) -> None:
         deps = self.store.state["deployments"]
-        advisories = self.store.state["advisories"]
         selected = deployment_ids or set(deps)
-        for dep_id in selected:
-            dep = deps[dep_id]
-            for adv_id, adv in advisories.items():
-                key = dep_id + "\x00" + adv_id
-                active = self.store.state["exposures"].get(key)
-                holding = self.matches(dep, adv)
-                if active and not holding:
-                    active["closed_day"] = day
-                    self.store.state["exposure_history"].append(copy.deepcopy(active))
-                    del self.store.state["exposures"][key]
-                elif active and holding:
-                    active["version"] = dep["packages"][adv["package"]]
-                elif holding:
-                    opened = {"deployment_id": dep_id, "advisory_id": adv_id,
-                              "package": adv["package"], "version": dep["packages"][adv["package"]],
-                              "opened_day": day, "fix_by": day + self.fix_window(adv["severity"]),
-                              "closed_day": None}
-                    self.store.state["exposures"][key] = opened
+        selected_deps = {dep_id: self.logic_deployment(deps[dep_id]) for dep_id in selected}
+        advisories = self.logic_advisories()
+        current = {
+            key: {
+                **exposure,
+                "version": version_text(tuple(exposure["version"])),
+            }
+            for key, exposure in self.store.state["exposures"].items()
+            if exposure["deployment_id"] in selected
+        }
+        transition = contract_transition_exposures(current, selected_deps, advisories, day)
+        for closed in transition.closed_exposures:
+            record = {
+                "deployment_id": closed.deployment_id, "advisory_id": closed.advisory_id,
+                "package": closed.package, "version": parse_version(closed.version),
+                "opened_day": closed.opened_day, "fix_by": closed.fix_by,
+                "closed_day": closed.closed_day,
+            }
+            self.store.state["exposure_history"].append(record)
+            self.store.state["exposures"].pop(closed.deployment_id + "\x00" + closed.advisory_id, None)
+        for key, exposure in transition.open_exposures.items():
+            self.store.state["exposures"][key[0] + "\x00" + key[1]] = {
+                "deployment_id": exposure.deployment_id, "advisory_id": exposure.advisory_id,
+                "package": exposure.package, "version": parse_version(exposure.version),
+                "opened_day": exposure.opened_day, "fix_by": exposure.fix_by,
+                "closed_day": None,
+            }
 
     @staticmethod
     def fix_window(severity: int) -> int:
@@ -429,26 +480,13 @@ class ExposureService:
     def plan_action(self, day: int, slots: int) -> tuple[int, Any]:
         if str(day) in self.store.state["plans"]:
             fail(409, "already_planned", "a plan already exists for this day")
-        ranked = []
-        for exposure in self.store.state["exposures"].values():
-            dep = self.store.state["deployments"][exposure["deployment_id"]]
-            if day % 7 not in dep["windows"]:
-                continue
-            adv = self.store.state["advisories"][exposure["advisory_id"]]
-            running = tuple(exposure["version"])
-            candidates = [v for v in self.released_newer(adv["package"], running)
-                          if v > running and not any(in_range(v, r) for r in adv["ranges"])]
-            if candidates:
-                ranked.append((-self.risk_weight(exposure, day), exposure["deployment_id"],
-                               exposure["advisory_id"], candidates[0], adv["package"]))
-        ranked.sort(key=lambda x: (x[0], x[1], x[2]))
-        upgrades: list[dict[str, Any]] = []
-        used: set[tuple[str, str]] = set()
-        for _, dep_id, _, version, package in ranked:
-            if len(upgrades) >= slots or (dep_id, package) in used:
-                continue
-            upgrades.append({"deployment_id": dep_id, "package": package, "version": version_text(version)})
-            used.add((dep_id, package))
+        deployments = {dep_id: self.logic_deployment(dep) for dep_id, dep in self.store.state["deployments"].items()}
+        advisories = self.logic_advisories()
+        exposures = [{**exposure, "version": version_text(tuple(exposure["version"]))}
+                     for exposure in self.store.state["exposures"].values()]
+        upgrades = [upgrade.as_dict() for upgrade in contract_build_plan(
+            slots, exposures, deployments, advisories, self.logic_releases(), day
+        )]
         plan = {"day": day, "slots": slots, "upgrades": upgrades}
         self.store.state["plans"][str(day)] = plan
         self.accept_day(day)

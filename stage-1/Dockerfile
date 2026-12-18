@@ -1,7 +1,7 @@
 FROM python:3.12-slim
 
 WORKDIR /app
-COPY app.py /app/app.py
+COPY app.py api_contract.py exposure.py /app/
 RUN mkdir -p /data
 ENV PYTHONUNBUFFERED=1
 EXPOSE 8080
