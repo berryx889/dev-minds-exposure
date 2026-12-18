@@ -48,6 +48,20 @@ class ParsedVersion:
     data: Any
 
 
+@dataclass(frozen=True)
+class Requirement:
+    ecosystem: str
+    package: str
+    range: "VersionRange"
+
+    def as_dict(self) -> dict[str, Any]:
+        def text(value: Any) -> str | None:
+            return None if value is None else version_text(value, self.ecosystem)
+        return {"package": self.package,
+                "range": {"introduced": text(self.range.introduced),
+                           "fixed": text(self.range.fixed)}}
+
+
 def _check_text(value: Any) -> str:
     if not isinstance(value, str) or len(value) > 64:
         raise ValueError("invalid version")
@@ -296,6 +310,48 @@ def in_any_range(version: Any, ranges: Iterable[Mapping[str, Any] | VersionRange
     return any(range_contains(item, version, ecosystem) for item in ranges)
 
 
+def normalize_requires(value: Any, ecosystem: str = "plain") -> tuple[Requirement, ...]:
+    """Validate and normalize a release's same-ecosystem requirements."""
+    eco = normalize_ecosystem(ecosystem)
+    if value is None:
+        return ()
+    if not isinstance(value, Sequence) or isinstance(value, (str, bytes)) or len(value) > 10:
+        raise ValueError("invalid requires")
+    result: list[Requirement] = []
+    seen: set[str] = set()
+    for item in value:
+        if not isinstance(item, Mapping) or set(item) != {"package", "range"}:
+            raise ValueError("invalid requirement")
+        package = item["package"]
+        if not isinstance(package, str) or not package or package in seen:
+            raise ValueError("duplicate or invalid requirement package")
+        seen.add(package)
+        result.append(Requirement(eco, package, parse_range(item["range"], eco)))
+    return tuple(result)
+
+
+def release_requires(release: Any, ecosystem: str | None = None) -> tuple[Requirement, ...]:
+    eco = normalize_ecosystem(ecosystem if ecosystem is not None else _field(release, "ecosystem", "plain"))
+    result = normalize_requires(_field(release, "requires", ()), eco)
+    own_package = _field(release, "package")
+    if any(item.package == own_package for item in result):
+        raise ValueError("release cannot require itself")
+    return result
+
+
+def release_record(release: Any) -> dict[str, Any]:
+    """Render a release while making the Stage 3 ``requires: []`` invariant explicit."""
+    eco = normalize_ecosystem(_field(release, "ecosystem", "plain"))
+    package = _field(release, "package")
+    version = _field(release, "version")
+    result = {"ecosystem": eco, "package": package, "version": version,
+              "day": _field(release, "day"),
+              "requires": [item.as_dict() for item in release_requires(release, eco)]}
+    if _field(release, "yanked", None) is not None:
+        result["yanked"] = bool(_field(release, "yanked"))
+    return result
+
+
 def fix_by_for(severity: int, opened_day: int) -> int:
     if type(severity) is not int or not 0 <= severity <= 100 or type(opened_day) is not int or opened_day < 0:
         raise ValueError("invalid severity or day")
@@ -389,6 +445,51 @@ def apply_deployment_change(deployment: Mapping[str, Any], day: int, *, critical
     return result
 
 
+def _scan_records(deployment: Any) -> list[Mapping[str, Any]]:
+    scans = _field(deployment, "scans", _field(deployment, "scan_history", ())) or ()
+    if isinstance(scans, Mapping):
+        result = []
+        for day, scan in scans.items():
+            if isinstance(scan, Mapping):
+                result.append({"day": int(day), **scan})
+        return sorted(result, key=lambda item: item["day"])
+    return sorted((scan for scan in scans if isinstance(scan, Mapping)), key=lambda item: item.get("day", -1))
+
+
+def deployment_packages_as_of(deployment: Any, as_of: int) -> tuple[tuple[dict[str, Any], ...], int | None]:
+    """Return the latest scan packages and day at or before ``as_of``."""
+    if type(as_of) is not int or as_of < 0:
+        raise ValueError("invalid as_of")
+    selected: Mapping[str, Any] | None = None
+    for scan in _scan_records(deployment):
+        if type(scan.get("day")) is int and scan["day"] <= as_of:
+            selected = scan
+    if selected is None:
+        last = _field(deployment, "last_scan_day")
+        if type(last) is int and last <= as_of:
+            selected = {"day": last, "packages": _field(deployment, "packages", ())}
+    if selected is None:
+        return (), None
+    packages = tuple(sorted((dict(item) for item in (selected.get("packages", ()) or ()) if isinstance(item, Mapping)), key=lambda item: (_field(item, "ecosystem", "plain"), _field(item, "package", ""))))
+    return packages, selected["day"]
+
+
+def deployment_as_of(deployment: Any, as_of: int) -> dict[str, Any]:
+    if type(as_of) is not int or as_of < 0:
+        raise ValueError("invalid as_of")
+    criticality, windows = deployment_settings_on_day(deployment, as_of)
+    packages, scan_day = deployment_packages_as_of(deployment, as_of)
+    result = {"deployment_id": _field(deployment, "deployment_id"),
+              "team_id": _field(deployment, "team_id"),
+              "criticality": criticality, "windows": list(windows),
+              "packages": list(packages), "last_scan_day": scan_day}
+    return result
+
+
+def reconstruct_deployment_as_of(deployment: Any, as_of: int) -> dict[str, Any]:
+    return deployment_as_of(deployment, as_of)
+
+
 def _freeze_intervals(deployment: Any) -> Iterable[Any]:
     return _field(deployment, "freezes", _field(deployment, "freeze_intervals", ())) or ()
 
@@ -416,6 +517,7 @@ class Exposure:
     fix_by: int
     closed_day: int | None = None
     ecosystem: str = "plain"
+    via: tuple[str, ...] = ()
 
     @property
     def key(self) -> ExposureKey:
@@ -423,7 +525,7 @@ class Exposure:
 
     def as_dict(self, *, day: int, advisory: Any) -> dict[str, Any]:
         exploited_day = _field(advisory, "exploited_day")
-        return {"deployment_id": self.deployment_id, "advisory_id": self.advisory_id, "ecosystem": self.ecosystem, "package": self.package, "version": self.version, "opened_day": self.opened_day, "fix_by": self.fix_by, "exploited": exploited_day is not None, "overdue": day > self.fix_by}
+        return {"deployment_id": self.deployment_id, "advisory_id": self.advisory_id, "ecosystem": self.ecosystem, "package": self.package, "version": self.version, "via": list(self.via), "opened_day": self.opened_day, "fix_by": self.fix_by, "exploited": exploited_day is not None and exploited_day <= day, "overdue": day > self.fix_by}
 
 
 class ExposureTransition(NamedTuple):
@@ -437,10 +539,10 @@ def _exposure_from(value: Exposure | Mapping[str, Any]) -> Exposure:
     required = ("deployment_id", "advisory_id", "package", "version", "opened_day", "fix_by")
     if any(name not in value for name in required):
         raise ValueError("invalid exposure")
-    return Exposure(str(value["deployment_id"]), str(value["advisory_id"]), str(value["package"]), value["version"], value["opened_day"], value["fix_by"], value.get("closed_day"), normalize_ecosystem(value.get("ecosystem", "plain")))
+    return Exposure(str(value["deployment_id"]), str(value["advisory_id"]), str(value["package"]), value["version"], value["opened_day"], value["fix_by"], value.get("closed_day"), normalize_ecosystem(value.get("ecosystem", "plain")), tuple(value.get("via", ())))
 
 
-def transition_exposures(current: Mapping[ExposureKey, Exposure | Mapping[str, Any]] | Iterable[Exposure | Mapping[str, Any]], deployments: Mapping[str, Any] | Iterable[Any], advisories: Mapping[str, Any] | Iterable[Any], day: int) -> ExposureTransition:
+def transition_exposures(current: Mapping[ExposureKey, Exposure | Mapping[str, Any]] | Iterable[Exposure | Mapping[str, Any]], deployments: Mapping[str, Any] | Iterable[Any], advisories: Mapping[str, Any] | Iterable[Any], day: int, releases: Mapping[Any, Any] | Iterable[Any] | None = None) -> ExposureTransition:
     if type(day) is not int or day < 0:
         raise ValueError("invalid day")
     deployment_map = dict(deployments) if isinstance(deployments, Mapping) else {str(_field(item, "deployment_id")): item for item in deployments}
@@ -455,7 +557,10 @@ def transition_exposures(current: Mapping[ExposureKey, Exposure | Mapping[str, A
         package_item = _package_records(deployment).get((exposure.ecosystem, exposure.package)) if deployment is not None else None
         exposed = package_item is not None and advisory is not None and _advisory_ecosystem(advisory) == exposure.ecosystem and in_any_range(_package_version(package_item, exposure.ecosystem), _advisory_ranges(advisory), exposure.ecosystem)
         if exposed:
-            open_exposures[key] = replace(exposure, version=_package_version(package_item, exposure.ecosystem))
+            via = exposure.via
+            if releases is not None:
+                via = tuple(exposure_via(exposure, deployment, releases))
+            open_exposures[key] = replace(exposure, version=_package_version(package_item, exposure.ecosystem), via=via)
         else:
             closed.append(replace(exposure, closed_day=day))
     for deployment_id, deployment in deployment_map.items():
@@ -469,7 +574,8 @@ def transition_exposures(current: Mapping[ExposureKey, Exposure | Mapping[str, A
                 continue
             version = _package_version(item, eco)
             if in_any_range(version, _advisory_ranges(advisory), eco):
-                open_exposures[key] = Exposure(str(deployment_id), str(advisory_id), str(package), version, day, fix_by_for(_field(advisory, "severity"), day), ecosystem=eco)
+                via = () if releases is None else tuple(exposure_via(Exposure(str(deployment_id), str(advisory_id), str(package), version, day, 0, ecosystem=eco), deployment, releases))
+                open_exposures[key] = Exposure(str(deployment_id), str(advisory_id), str(package), version, day, fix_by_for(_field(advisory, "severity"), day), ecosystem=eco, via=via)
     return ExposureTransition(open_exposures, tuple(sorted(closed, key=lambda x: x.key)))
 
 
@@ -482,8 +588,40 @@ def exposure_weight(exposure: Exposure | Mapping[str, Any], deployment: Any, adv
     return criticality * _field(advisory, "severity") * factor
 
 
-def exposure_record(exposure: Exposure | Mapping[str, Any], advisory: Any, day: int) -> dict[str, Any]:
-    return _exposure_from(exposure).as_dict(day=day, advisory=advisory)
+def exposure_record(exposure: Exposure | Mapping[str, Any], advisory: Any, day: int, deployment: Any | None = None, releases: Mapping[Any, Any] | Iterable[Any] | None = None) -> dict[str, Any]:
+    item = _exposure_from(exposure)
+    if deployment is not None and releases is not None:
+        item = replace(item, via=tuple(exposure_via(item, deployment, releases)))
+    return item.as_dict(day=day, advisory=advisory)
+
+
+def exposures_as_of(exposures: Mapping[Any, Any] | Iterable[Any], as_of: int, deployments: Mapping[str, Any] | None = None, releases: Mapping[Any, Any] | Iterable[Any] | None = None) -> tuple[Exposure, ...]:
+    """Filter exposure history to those open at the end of ``as_of``."""
+    if type(as_of) is not int or as_of < 0:
+        raise ValueError("invalid as_of")
+    raw_values = exposures.values() if isinstance(exposures, Mapping) else exposures
+    result: list[Exposure] = []
+    for raw in raw_values:
+        item = _exposure_from(raw)
+        if item.opened_day > as_of or item.closed_day is not None and item.closed_day <= as_of:
+            continue
+        history = _field(raw, "history", ()) or ()
+        chosen = None
+        for entry in history:
+            if isinstance(entry, Mapping) and type(entry.get("day")) is int and entry["day"] <= as_of:
+                chosen = entry
+        if chosen is not None:
+            item = replace(item, version=chosen.get("version", item.version), via=tuple(chosen.get("via", item.via)))
+        if deployments is not None and releases is not None:
+            deployment = deployments.get(item.deployment_id)
+            if deployment is not None:
+                item = replace(item, via=tuple(exposure_via(item, deployment, releases)))
+        result.append(item)
+    return tuple(sorted(result, key=lambda value: (value.deployment_id, value.advisory_id)))
+
+
+def reconstruct_exposures_as_of(exposures: Mapping[Any, Any] | Iterable[Any], as_of: int, deployments: Mapping[str, Any] | None = None, releases: Mapping[Any, Any] | Iterable[Any] | None = None) -> tuple[Exposure, ...]:
+    return exposures_as_of(exposures, as_of, deployments, releases)
 
 
 def _exposure_items(exposures: Mapping[Any, Any] | Iterable[Any]) -> list[Exposure]:
@@ -494,7 +632,7 @@ def _exposure_items(exposures: Mapping[Any, Any] | Iterable[Any]) -> list[Exposu
 def summarize_exposures(exposures: Mapping[Any, Any] | Iterable[Any], deployments: Mapping[str, Any], advisories: Mapping[str, Any], day: int) -> dict[str, int]:
     items = _exposure_items(exposures)
     overdue = sum(day > item.fix_by for item in items)
-    exploited = sum(_field(advisories.get(item.advisory_id), "exploited_day") is not None for item in items if item.advisory_id in advisories)
+    exploited = sum(_field(advisories.get(item.advisory_id), "exploited_day") is not None and _field(advisories.get(item.advisory_id), "exploited_day") <= day for item in items if item.advisory_id in advisories)
     risk = sum(exposure_weight(item, deployments[item.deployment_id], advisories[item.advisory_id], day) for item in items if item.deployment_id in deployments and item.advisory_id in advisories)
     return {"day": day, "open_exposures": len(items), "overdue": overdue, "exploited_open": exploited, "risk": risk}
 
@@ -506,6 +644,7 @@ class ReleaseCandidate:
     version: str
     parsed: Any
     yanked: bool = False
+    requires: tuple[Requirement, ...] = ()
 
 
 def _yanked_for(yanked: Any, eco: str, package: str, version: str, parsed: Any) -> bool:
@@ -550,10 +689,112 @@ def _release_table(releases: Mapping[Any, Any] | Iterable[Any], yanked: Any = No
         parsed = parse_version(version, eco)
         yank = bool(_field(item, "yanked", False)) if not isinstance(item, str) else False
         yank = yank or _yanked_for(yanked, eco, package, version, parsed)
-        grouped.setdefault((eco, package), []).append(ReleaseCandidate(eco, package, version, parsed, yank))
+        requires = () if isinstance(item, str) else release_requires(item, eco)
+        grouped.setdefault((eco, package), []).append(ReleaseCandidate(eco, package, version, parsed, yank, requires))
     def compare(a: ReleaseCandidate, b: ReleaseCandidate) -> int:
         return compare_versions(a.parsed, b.parsed, a.ecosystem) or _cmp_int((a.version > b.version) - (a.version < b.version), 0)
     return {key: tuple(sorted(values, key=cmp_to_key(compare))) for key, values in grouped.items()}
+
+
+def _release_for(item: Any, table: Mapping[PackageKey, tuple[ReleaseCandidate, ...]]) -> ReleaseCandidate | None:
+    eco, package = _record_package_key(item)
+    version = _field(item, "version")
+    for candidate in table.get((eco, package), ()):
+        if candidate.version == version or equivalent_versions(candidate.parsed, version, eco):
+            return candidate
+    return None
+
+
+def dependency_graph(deployment: Any, releases: Mapping[Any, Any] | Iterable[Any]) -> dict[PackageKey, tuple[PackageKey, ...]]:
+    """Return installed-package edges from requiring package to dependency."""
+    table = _release_table(releases)
+    result: dict[PackageKey, tuple[PackageKey, ...]] = {}
+    installed = _package_records(deployment)
+    for key, item in installed.items():
+        candidate = _release_for(item, table)
+        result[key] = tuple((requirement.ecosystem, requirement.package)
+                            for requirement in (candidate.requires if candidate else ())
+                            if (requirement.ecosystem, requirement.package) in installed)
+    return result
+
+
+def _resulting_packages(deployment: Any, upgrades: Iterable[PlanUpgrade] = ()) -> dict[PackageKey, dict[str, Any]]:
+    result: dict[PackageKey, dict[str, Any]] = {}
+    for key, item in _package_records(deployment).items():
+        if isinstance(item, Mapping):
+            result[key] = dict(item)
+        else:
+            result[key] = {"ecosystem": key[0], "package": key[1], "version": _field(item, "version")}
+    for upgrade in upgrades:
+        key = (normalize_ecosystem(upgrade.ecosystem), upgrade.package)
+        if key in result:
+            result[key]["version"] = upgrade.version
+    return result
+
+
+def requirements_hold(deployment: Any, releases: Mapping[Any, Any] | Iterable[Any], upgrades: Iterable[PlanUpgrade] = ()) -> bool:
+    """Whether all installed release requirements hold after simultaneous upgrades."""
+    table = _release_table(releases)
+    installed = _resulting_packages(deployment, upgrades)
+    for item in installed.values():
+        candidate = _release_for(item, table)
+        if candidate is None:
+            continue
+        for requirement in candidate.requires:
+            dependency = installed.get((requirement.ecosystem, requirement.package))
+            if dependency is None or not requirement.range.contains(_field(dependency, "version")):
+                return False
+    return True
+
+
+def requirements_hold_for(deployment: Any, releases: Mapping[Any, Any] | Iterable[Any], upgrades: Iterable[PlanUpgrade] = ()) -> bool:
+    """Alias with a descriptive name for integrators."""
+    return requirements_hold(deployment, releases, upgrades)
+
+
+def top_level_packages(deployment: Any, releases: Mapping[Any, Any] | Iterable[Any]) -> tuple[str, ...]:
+    installed = _package_records(deployment)
+    graph = dependency_graph(deployment, releases)
+    required: set[PackageKey] = {dependency for dependencies in graph.values() for dependency in dependencies}
+    return tuple(sorted({package for eco, package in installed if (eco, package) not in required}))
+
+
+def exposure_via(exposure: Exposure | Mapping[str, Any], deployment: Any, releases: Mapping[Any, Any] | Iterable[Any], upgrades: Iterable[PlanUpgrade] = ()) -> tuple[str, ...]:
+    """List top-level package names that reach an exposure's package."""
+    item = _exposure_from(exposure)
+    if upgrades:
+        effective = dict(deployment) if isinstance(deployment, Mapping) else deployment
+        if isinstance(effective, Mapping):
+            effective = dict(effective)
+            effective["packages"] = list(_resulting_packages(deployment, upgrades).values())
+    else:
+        effective = deployment
+    graph = dependency_graph(effective, releases)
+    target = (item.ecosystem, item.package)
+    roots = top_level_packages(effective, releases)
+    installed = _package_records(effective)
+    result: list[str] = []
+    for root in roots:
+        starts = [key for key in installed if key[1] == root]
+        seen: set[PackageKey] = set()
+        stack = list(starts)
+        reaches = False
+        while stack:
+            key = stack.pop()
+            if key in seen:
+                continue
+            seen.add(key)
+            if key == target:
+                reaches = True
+                break
+            stack.extend(graph.get(key, ()))
+        if reaches:
+            result.append(root)
+    return tuple(result)
+
+
+def via_for_exposure(exposure: Exposure | Mapping[str, Any], deployment: Any, releases: Mapping[Any, Any] | Iterable[Any], upgrades: Iterable[PlanUpgrade] = ()) -> tuple[str, ...]:
+    return exposure_via(exposure, deployment, releases, upgrades)
 
 
 def select_release_candidate(package: str, current_version: str, advisory: Any, releases: Mapping[Any, Any] | Iterable[Any], ecosystem: str | None = None, *, yanked: Any = None) -> str | None:
@@ -623,6 +864,128 @@ class PlanUpgrade:
         return {"deployment_id": self.deployment_id, "ecosystem": self.ecosystem, "package": self.package, "version": self.version}
 
 
+def upgrade_set_allowed(deployment: Any, upgrades: Iterable[PlanUpgrade], releases: Mapping[Any, Any] | Iterable[Any]) -> bool:
+    """Validate one simultaneous set under the Stage 3 dependency rule."""
+    upgrades = tuple(upgrades)
+    installed = _package_records(deployment)
+    seen: set[PackageKey] = set()
+    for upgrade in upgrades:
+        key = (normalize_ecosystem(upgrade.ecosystem), upgrade.package)
+        if key in seen or key not in installed:
+            return False
+        seen.add(key)
+        current = _package_version(installed[key], key[0])
+        if compare_versions(upgrade.version, current, key[0]) <= 0:
+            return False
+    return requirements_hold(deployment, releases, upgrades)
+
+
+def _release_candidates_for(key: PackageKey, current: str, table: Mapping[PackageKey, tuple[ReleaseCandidate, ...]], predicate: Any = None) -> Iterable[ReleaseCandidate]:
+    for candidate in table.get(key, ()):
+        if candidate.yanked or compare_versions(candidate.parsed, current, key[0]) <= 0:
+            continue
+        if predicate is None or predicate(candidate):
+            yield candidate
+
+
+def _dependency_closure(deployment: Any, initial: Iterable[PlanUpgrade], table: Mapping[PackageKey, tuple[ReleaseCandidate, ...]]) -> tuple[PlanUpgrade, ...] | None:
+    """Greedily add the oldest installed-package upgrades needed by a set."""
+    installed = _package_records(deployment)
+    result: dict[PackageKey, PlanUpgrade] = {(u.ecosystem, u.package): u for u in initial}
+    if any(key not in installed for key in result):
+        return None
+    for _ in range(len(installed) * 3 + 1):
+        changed = False
+        effective = _resulting_packages(deployment, result.values())
+        candidates: dict[PackageKey, ReleaseCandidate] = {}
+        for key, item in effective.items():
+            selected = _release_for(item, table)
+            if selected is not None:
+                candidates[key] = selected
+        # Requirements of every selected release must hold.
+        # Only requirements of packages being upgraded are forced directly;
+        # unchanged requiring packages are handled by the reverse-dependency
+        # pass below, which may upgrade those packages instead.
+        for key in tuple(result):
+            release = candidates.get(key)
+            if release is None:
+                continue
+            for requirement in release.requires:
+                dependency_key = (requirement.ecosystem, requirement.package)
+                dependency = effective.get(dependency_key)
+                if dependency is None:
+                    return None
+                if requirement.range.contains(_field(dependency, "version")):
+                    continue
+                current = _field(installed[dependency_key], "version")
+                replacement = next(_release_candidates_for(dependency_key, current, table, lambda item, req=requirement: req.range.contains(item.version)), None)
+                if replacement is None:
+                    return None
+                upgrade = PlanUpgrade(_field(deployment, "deployment_id"), dependency_key[1], replacement.version, ecosystem=dependency_key[0])
+                if result.get(dependency_key) != upgrade:
+                    result[dependency_key] = upgrade
+                    changed = True
+        # Requirements on an upgraded package may force a requiring package up.
+        effective = _resulting_packages(deployment, result.values())
+        for requiring_key, item in tuple(effective.items()):
+            release = _release_for(item, table)
+            if release is None:
+                continue
+            bad_requirements = [req for req in release.requires if (req.ecosystem, req.package) in result and not req.range.contains(_field(effective[(req.ecosystem, req.package)], "version"))]
+            if not bad_requirements:
+                continue
+            current = _field(installed[requiring_key], "version")
+            def compatible(candidate: ReleaseCandidate) -> bool:
+                return all(req.range.contains(_field(effective[(req.ecosystem, req.package)], "version")) for req in candidate.requires if (req.ecosystem, req.package) in effective and (req.ecosystem, req.package) in result) and all(any(r.package == req.package and r.range.contains(_field(effective[(req.ecosystem, req.package)], "version")) for r in candidate.requires) for req in bad_requirements)
+            replacement = next(_release_candidates_for(requiring_key, current, table, compatible), None)
+            if replacement is None:
+                return None
+            upgrade = PlanUpgrade(_field(deployment, "deployment_id"), requiring_key[1], replacement.version, ecosystem=requiring_key[0])
+            if result.get(requiring_key) != upgrade:
+                result[requiring_key] = upgrade
+                changed = True
+        if not changed:
+            break
+    output = tuple(sorted(result.values(), key=lambda u: (u.deployment_id, u.ecosystem, u.package, u.version)))
+    effective = _resulting_packages(deployment, output)
+    for item in effective.values():
+        release = _release_for(item, table)
+        if release is None:
+            continue
+        for requirement in release.requires:
+            dependency = effective.get((requirement.ecosystem, requirement.package))
+            if dependency is None or not requirement.range.contains(_field(dependency, "version")):
+                return None
+    return output
+
+
+def allowed_upgrade_sets_for_exposure(exposure: Exposure | Mapping[str, Any], deployment: Any, advisory: Any, releases: Mapping[Any, Any] | Iterable[Any], existing: Iterable[PlanUpgrade] = (), *, yanked: Any = None) -> tuple[tuple[PlanUpgrade, ...], ...]:
+    """Return dependency-safe sets, oldest closing targets first."""
+    item = _exposure_from(exposure)
+    table = _release_table(releases, yanked)
+    installed = _package_records(deployment)
+    key = (item.ecosystem, item.package)
+    package = installed.get(key)
+    if package is None:
+        return ()
+    current = _package_version(package, item.ecosystem)
+    ranges = _advisory_ranges(advisory, item.ecosystem)
+    sets: list[tuple[PlanUpgrade, ...]] = []
+    for candidate in table.get(key, ()):
+        if candidate.yanked or compare_versions(candidate.parsed, current, item.ecosystem) <= 0 or any(r.contains(candidate.parsed) for r in ranges):
+            continue
+        target = PlanUpgrade(_field(deployment, "deployment_id"), item.package, candidate.version, item.advisory_id, item.ecosystem)
+        closure = _dependency_closure(deployment, tuple(existing) + (target,), table)
+        if closure is not None and upgrade_set_allowed(deployment, closure, releases):
+            sets.append(closure)
+    return tuple(sets)
+
+
+def allowed_upgrade_set_for_exposure(exposure: Exposure | Mapping[str, Any], deployment: Any, advisory: Any, releases: Mapping[Any, Any] | Iterable[Any], existing: Iterable[PlanUpgrade] = (), *, yanked: Any = None) -> tuple[PlanUpgrade, ...] | None:
+    sets = allowed_upgrade_sets_for_exposure(exposure, deployment, advisory, releases, existing, yanked=yanked)
+    return sets[0] if sets else None
+
+
 def upgrade_slot_key(upgrade: PlanUpgrade) -> tuple[Any, ...]:
     if upgrade.ecosystem == "plain":
         return ("plain", upgrade.deployment_id, upgrade.package)
@@ -650,20 +1013,70 @@ def build_plan(slots: int, exposures: Mapping[Any, Any] | Iterable[Any], deploym
     selected: list[PlanUpgrade] = []
     used_pairs: set[tuple[str, str, str]] = set()
     used_slots: set[tuple[Any, ...]] = set()
-    for candidate in rank_plan_candidates(exposures, deployments, advisories, releases, day, yanked=yanked, frozen=frozen):
+    exposure_map = {(item.deployment_id, item.advisory_id): item for item in _exposure_items(exposures)}
+    ranked = rank_plan_candidates(exposures, deployments, advisories, releases, day, yanked=yanked, frozen=frozen)
+
+    def try_add(candidate: PlanUpgrade, sets: Iterable[tuple[PlanUpgrade, ...]]) -> bool:
+        for complete in sets:
+            additions = [upgrade for upgrade in complete if (upgrade.deployment_id, upgrade.ecosystem, upgrade.package) not in used_pairs]
+            if not additions:
+                continue
+            if any((upgrade.deployment_id, upgrade.ecosystem, upgrade.package) in used_pairs for upgrade in additions):
+                continue
+            slot_keys = {upgrade_slot_key(upgrade) for upgrade in additions}
+            additional_slots = len(slot_keys - used_slots)
+            if len(used_slots) + additional_slots > slots:
+                continue
+            used_pairs.update((upgrade.deployment_id, upgrade.ecosystem, upgrade.package) for upgrade in additions)
+            used_slots.update(slot_keys)
+            selected.extend(additions)
+            return True
+        return False
+
+    # A single ranked walk is equivalent to repeated walks once a package pair
+    # is selected: that pair cannot be upgraded again, while any dependency
+    # additions are already included in the simultaneous set.  This keeps the
+    # normal 300-deployment/600-advisory workload linear.
+    added_any = False
+    for candidate in ranked:
         pair = (candidate.deployment_id, candidate.ecosystem, candidate.package)
         if pair in used_pairs:
             continue
-        key = upgrade_slot_key(candidate)
-        additional = key not in used_slots
-        if len(used_slots) + int(additional) > slots:
+        exposure = exposure_map.get((candidate.deployment_id, candidate.advisory_id))
+        advisory = advisories.get(candidate.advisory_id)
+        deployment = deployments.get(candidate.deployment_id)
+        if exposure is None or advisory is None or deployment is None:
             continue
-        used_pairs.add(pair)
-        used_slots.add(key)
-        selected.append(candidate)
+        existing = [upgrade for upgrade in selected if upgrade.deployment_id == candidate.deployment_id]
+        sets = allowed_upgrade_sets_for_exposure(exposure, deployment, advisory, releases, existing, yanked=yanked)
+        if try_add(candidate, sets):
+            added_any = True
+    if not added_any:
+        # If no ranked exposure accepted its oldest target, use the first
+        # exposure whose smallest allowed simultaneous set fits the slots.
+        fallback: tuple[int, int, PlanUpgrade, tuple[PlanUpgrade, ...]] | None = None
+        for candidate in ranked:
+            exposure = exposure_map.get((candidate.deployment_id, candidate.advisory_id))
+            advisory = advisories.get(candidate.advisory_id)
+            deployment = deployments.get(candidate.deployment_id)
+            if exposure is None or advisory is None or deployment is None:
+                continue
+            existing = [upgrade for upgrade in selected if upgrade.deployment_id == candidate.deployment_id]
+            for complete in allowed_upgrade_sets_for_exposure(exposure, deployment, advisory, releases, existing, yanked=yanked):
+                additions = [upgrade for upgrade in complete if (upgrade.deployment_id, upgrade.ecosystem, upgrade.package) not in used_pairs]
+                if not additions:
+                    continue
+                slot_keys = {upgrade_slot_key(upgrade) for upgrade in additions}
+                if len(used_slots) + len(slot_keys - used_slots) > slots:
+                    continue
+                option = (len(additions), len(selected), candidate, complete)
+                if fallback is None or option[:2] < fallback[:2]:
+                    fallback = option
+        if fallback is not None:
+            try_add(fallback[2], (fallback[3],))
     return tuple(selected)
 
 
 __all__ = [
-    "ECOSYSTEMS", "Exposure", "ExposureKey", "ExposureTransition", "PackageKey", "ParsedVersion", "PlanUpgrade", "ReleaseCandidate", "Version", "VersionRange", "apply_deployment_change", "build_plan", "compare_versions", "deployment_frozen", "deployment_settings_on_day", "equivalent_versions", "exposure_record", "exposure_weight", "fix_by_for", "in_any_range", "is_frozen", "normalize_ecosystem", "package_identity", "parse_range", "parse_version", "plan_slot_count", "range_contains", "rank_plan_candidates", "select_release_candidate", "summarize_exposures", "transition_exposures", "upgrade_slot_key", "version_text", "window_includes"
+    "ECOSYSTEMS", "Exposure", "ExposureKey", "ExposureTransition", "PackageKey", "ParsedVersion", "PlanUpgrade", "ReleaseCandidate", "Requirement", "Version", "VersionRange", "allowed_upgrade_set_for_exposure", "allowed_upgrade_sets_for_exposure", "apply_deployment_change", "build_plan", "compare_versions", "dependency_graph", "deployment_as_of", "deployment_frozen", "deployment_packages_as_of", "deployment_settings_on_day", "equivalent_versions", "exposure_record", "exposure_via", "exposure_weight", "exposures_as_of", "fix_by_for", "in_any_range", "is_frozen", "normalize_ecosystem", "normalize_requires", "package_identity", "parse_range", "parse_version", "plan_slot_count", "range_contains", "rank_plan_candidates", "reconstruct_deployment_as_of", "reconstruct_exposures_as_of", "release_record", "release_requires", "requirements_hold", "requirements_hold_for", "select_release_candidate", "summarize_exposures", "top_level_packages", "transition_exposures", "upgrade_set_allowed", "upgrade_slot_key", "via_for_exposure", "version_text", "window_includes"
 ]
