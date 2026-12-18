@@ -455,12 +455,15 @@ _ROUTES: tuple[tuple[str, str, frozenset[str], str, str, bool, bool], ...] = (
     ("POST", "/releases", frozenset({"feed"}), "release", "none", True, False),
     ("POST", "/yanks", frozenset({"feed"}), "yank", "none", True, False),
     ("POST", "/advisories", frozenset({"feed"}), "advisory", "none", True, False),
-    ("POST", "/advisories/{advisory_id}/exploited", frozenset({"feed"}), "day", "none", True, False),
+    ("POST", "/advisories/{advisory_id}/amendments", frozenset({"feed"}), "amendment", "none", True, False),
+    ("POST", "/advisories/{advisory_id}/withdrawal", frozenset({"feed"}), "withdrawal", "none", True, False),
+    ("POST", "/advisories/{advisory_id}/exploited", frozenset({"feed"}), "exploited", "none", True, False),
     ("GET", "/advisories/{advisory_id}", frozenset({"ops"}), "none", "none", False, False),
     ("POST", "/deployments/{deployment_id}/scans", frozenset({"scanner"}), "scan", "none", True, False),
     ("GET", "/deployments/{deployment_id}", frozenset({"team", "ops"}), "none", "history", False, False),
     ("POST", "/deployments/{deployment_id}/changes", frozenset({"ops"}), "change", "none", True, False),
     ("POST", "/freezes", frozenset({"team", "ops"}), "freeze", "none", True, False),
+    ("POST", "/acceptances", frozenset({"team", "ops"}), "acceptance", "none", True, False),
     ("GET", "/exposures", frozenset({"team", "ops"}), "none", "exposures", False, False),
     ("POST", "/plans", frozenset({"ops"}), "plan", "none", True, False),
     ("GET", "/summary", frozenset({"ops"}), "none", "history", False, False),
@@ -628,6 +631,49 @@ def _validate_body(kind: str, body: Any) -> Any:
         _required(value, {"day"})
         validate_day(value["day"])
         return value
+    if kind == "exploited":
+        _exact_fields(value, {"day", "since"})
+        _required(value, {"day"})
+        day = validate_day(value["day"])
+        if "since" in value:
+            since = validate_day(value["since"], field="since")
+            if since > day:
+                _fail("since must not be later than day")
+        return value
+    if kind == "amendment":
+        _exact_fields(value, {"day", "ranges", "severity"})
+        _required(value, {"day"})
+        if "ranges" not in value and "severity" not in value:
+            _fail("amendment requires ranges or severity")
+        validate_day(value["day"])
+        if "ranges" in value:
+            if not isinstance(value["ranges"], list) or not 1 <= len(value["ranges"]) <= 10:
+                _fail("ranges must contain 1 to 10 ranges")
+            normalized_ranges = []
+            for index, item in enumerate(value["ranges"]):
+                item = _object(item, name=f"ranges[{index}]")
+                _exact_fields(item, {"introduced", "fixed"}, name=f"ranges[{index}]")
+                _required(item, {"introduced", "fixed"}, name=f"ranges[{index}]")
+                normalized_ranges.append({"introduced": item["introduced"], "fixed": item["fixed"]})
+            value["ranges"] = normalized_ranges
+        if "severity" in value:
+            validate_severity(value["severity"])
+        return value
+    if kind == "withdrawal":
+        _exact_fields(value, {"day"})
+        _required(value, {"day"})
+        validate_day(value["day"])
+        return value
+    if kind == "acceptance":
+        _exact_fields(value, {"deployment_id", "advisory_id", "until", "day"})
+        _required(value, {"deployment_id", "advisory_id", "until", "day"})
+        validate_id(value["deployment_id"], field="deployment_id")
+        validate_id(value["advisory_id"], field="advisory_id")
+        day = validate_day(value["day"])
+        until = validate_day(value["until"], field="until")
+        if until < day:
+            _fail("until must be greater than or equal to day")
+        return value
     if kind == "scan":
         _exact_fields(value, {"day", "packages"})
         _required(value, {"day", "packages"})
@@ -672,9 +718,11 @@ def _validate_query(kind: str, query: Mapping[str, Any]) -> dict[str, Any]:
         return {}
     allowed = {"as_of"}
     if kind == "exposures":
-        allowed |= {"deployment_id", "limit", "after", "ecosystem"}
+        allowed |= {"deployment_id", "limit", "after", "ecosystem", "known"}
     elif kind != "history":
         _fail(f"unsupported contract query kind {kind!r}")
+    else:
+        allowed |= {"known"}
     _exact_fields(query, allowed, name="query")
     if "deployment_id" in query:
         validate_id(query["deployment_id"], field="deployment_id")
@@ -701,6 +749,15 @@ def _validate_query(kind: str, query: Mapping[str, Any]) -> dict[str, Any]:
         if not _is_int(raw) or raw < 0:
             _fail("as_of must be a non-negative integer")
         query["as_of"] = raw
+    if "known" in query:
+        if "as_of" not in query:
+            _fail("known requires as_of")
+        raw = query["known"]
+        if isinstance(raw, str) and re.fullmatch(r"[0-9]+", raw):
+            raw = int(raw)
+        if not _is_int(raw) or raw < 0:
+            _fail("known must be a non-negative integer")
+        query["known"] = raw
     return query
 
 
@@ -753,7 +810,7 @@ def validate_request(
             except (TypeError, ValueError):
                 _fail("repeated_request hook must return (status, body) or None")
             raise IdempotencyReplay(status, response_body)
-    if route.body_kind in {"tokens", "release", "yank", "advisory", "day", "scan", "change", "freeze", "plan"}:
+    if route.body_kind in {"tokens", "release", "yank", "advisory", "day", "exploited", "amendment", "withdrawal", "acceptance", "scan", "change", "freeze", "plan"}:
         day = decoded.get("day")
         if hooks.current_day is not None and day < hooks.current_day():
             raise ContractError("stale_time", "request day is older than accepted time", 409)
@@ -779,8 +836,8 @@ def token_response(team_id: str | None, day: int) -> dict[str, Any]:
 
 def advisory_response(advisory: Mapping[str, Any]) -> dict[str, Any]:
     value = _object(dict(advisory), name="advisory")
-    _exact_fields(value, {"advisory_id", "ecosystem", "package", "ranges", "severity", "likelihood", "published_day", "exploited_day"}, name="advisory")
-    _required(value, {"advisory_id", "package", "ranges", "severity", "likelihood", "published_day", "exploited_day"}, name="advisory")
+    _exact_fields(value, {"advisory_id", "ecosystem", "package", "ranges", "severity", "likelihood", "published_day", "exploited_day", "amended_day", "withdrawn_day"}, name="advisory")
+    _required(value, {"advisory_id", "package", "ranges", "severity", "likelihood", "published_day", "exploited_day", "amended_day", "withdrawn_day"}, name="advisory")
     validate_id(value["advisory_id"], field="advisory_id")
     ecosystem = validate_ecosystem(value.get("ecosystem", "plain"))
     validate_package(value["package"])
@@ -793,6 +850,9 @@ def advisory_response(advisory: Mapping[str, Any]) -> dict[str, Any]:
     validate_day(value["published_day"])
     if value["exploited_day"] is not None:
         validate_day(value["exploited_day"], field="exploited_day")
+    for name in ("amended_day", "withdrawn_day"):
+        if value[name] is not None:
+            validate_day(value[name], field=name)
     return {"advisory": value}
 
 
@@ -812,7 +872,7 @@ def deployment_response(deployment: Mapping[str, Any]) -> dict[str, Any]:
 
 def exposure_response(exposure: Mapping[str, Any]) -> dict[str, Any]:
     value = _object(dict(exposure), name="exposure")
-    allowed = {"deployment_id", "advisory_id", "ecosystem", "package", "version", "via", "opened_day", "fix_by", "exploited", "overdue"}
+    allowed = {"deployment_id", "advisory_id", "ecosystem", "package", "version", "via", "opened_day", "fix_by", "exploited", "overdue", "accepted_until"}
     _exact_fields(value, allowed, name="exposure")
     _required(value, allowed, name="exposure")
     validate_id(value["deployment_id"], field="deployment_id")
@@ -827,6 +887,8 @@ def exposure_response(exposure: Mapping[str, Any]) -> dict[str, Any]:
     validate_day(value["fix_by"], field="fix_by")
     if not isinstance(value["exploited"], bool) or not isinstance(value["overdue"], bool):
         _fail("exposure flags must be booleans")
+    if value["accepted_until"] is not None:
+        validate_day(value["accepted_until"], field="accepted_until")
     return value
 
 
