@@ -730,8 +730,9 @@ def error_response(error: ContractError) -> tuple[int, dict[str, dict[str, str]]
     return error.status, error.envelope()
 
 
-def release_response(package: str, version: str, day: int) -> dict[str, Any]:
-    return {"release": {"package": validate_package(package), "version": validate_version(version), "day": validate_day(day)}}
+def release_response(package: str, version: str, day: int, *, ecosystem: str = "plain") -> dict[str, Any]:
+    ecosystem = validate_ecosystem(ecosystem)
+    return {"release": {"ecosystem": ecosystem, "package": validate_package(package), "version": validate_version(version, ecosystem=ecosystem), "day": validate_day(day)}}
 
 
 def token_response(team_id: str | None, day: int) -> dict[str, Any]:
@@ -743,13 +744,15 @@ def token_response(team_id: str | None, day: int) -> dict[str, Any]:
 
 def advisory_response(advisory: Mapping[str, Any]) -> dict[str, Any]:
     value = _object(dict(advisory), name="advisory")
-    _exact_fields(value, {"advisory_id", "package", "ranges", "severity", "likelihood", "published_day", "exploited_day"}, name="advisory")
+    _exact_fields(value, {"advisory_id", "ecosystem", "package", "ranges", "severity", "likelihood", "published_day", "exploited_day"}, name="advisory")
     _required(value, {"advisory_id", "package", "ranges", "severity", "likelihood", "published_day", "exploited_day"}, name="advisory")
     validate_id(value["advisory_id"], field="advisory_id")
+    ecosystem = validate_ecosystem(value.get("ecosystem", "plain"))
     validate_package(value["package"])
     if not isinstance(value["ranges"], list):
         _fail("advisory.ranges must be a list")
-    value["ranges"] = [validate_range(item, field="advisory.ranges") for item in value["ranges"]]
+    value["ranges"] = [validate_range(item, field="advisory.ranges", ecosystem=ecosystem) for item in value["ranges"]]
+    value["ecosystem"] = ecosystem
     validate_severity(value["severity"])
     validate_likelihood(value["likelihood"])
     validate_day(value["published_day"])
@@ -774,13 +777,15 @@ def deployment_response(deployment: Mapping[str, Any]) -> dict[str, Any]:
 
 def exposure_response(exposure: Mapping[str, Any]) -> dict[str, Any]:
     value = _object(dict(exposure), name="exposure")
-    allowed = {"deployment_id", "advisory_id", "package", "version", "opened_day", "fix_by", "exploited", "overdue"}
+    allowed = {"deployment_id", "advisory_id", "ecosystem", "package", "version", "opened_day", "fix_by", "exploited", "overdue"}
     _exact_fields(value, allowed, name="exposure")
     _required(value, allowed, name="exposure")
     validate_id(value["deployment_id"], field="deployment_id")
     validate_id(value["advisory_id"], field="advisory_id")
+    ecosystem = validate_ecosystem(value.get("ecosystem", "plain"))
     validate_package(value["package"])
-    validate_version(value["version"])
+    validate_version(value["version"], ecosystem=ecosystem)
+    value["ecosystem"] = ecosystem
     validate_day(value["opened_day"], field="opened_day")
     validate_day(value["fix_by"], field="fix_by")
     if not isinstance(value["exploited"], bool) or not isinstance(value["overdue"], bool):
@@ -800,15 +805,16 @@ def plan_response(plan: Mapping[str, Any]) -> dict[str, Any]:
     seen: set[tuple[str, str]] = set()
     for index, item in enumerate(value["upgrades"]):
         item = _object(item, name=f"upgrades[{index}]")
-        _exact_fields(item, {"deployment_id", "package", "version"}, name=f"upgrades[{index}]")
+        _exact_fields(item, {"deployment_id", "ecosystem", "package", "version"}, name=f"upgrades[{index}]")
         _required(item, {"deployment_id", "package", "version"}, name=f"upgrades[{index}]")
         deployment_id = validate_id(item["deployment_id"], field="deployment_id")
+        ecosystem = validate_ecosystem(item.get("ecosystem", "plain"))
         package = validate_package(item["package"])
-        version = validate_version(item["version"])
-        if (deployment_id, package) in seen:
+        version = validate_version(item["version"], ecosystem=ecosystem)
+        if (deployment_id, ecosystem, package) in seen:
             _fail("plan has more than one upgrade for a deployment and package")
-        seen.add((deployment_id, package))
-        upgrades.append({"deployment_id": deployment_id, "package": package, "version": version})
+        seen.add((deployment_id, ecosystem, package))
+        upgrades.append({"deployment_id": deployment_id, "ecosystem": ecosystem, "package": package, "version": version})
     value["upgrades"] = upgrades
     return {"plan": value}
 
