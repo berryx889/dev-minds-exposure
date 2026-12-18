@@ -576,6 +576,10 @@ def _validate_body(kind: str, body: Any) -> Any:
             if not isinstance(role, str) or role not in {"feed", "scanner", "team"}:
                 _fail("role must be feed, scanner, or team")
             selectors.append(role)
+        elif "team_id" in value:
+            # The simulator's established wire form identifies team-token
+            # rotation by team_id and omits the redundant role field.
+            selectors.append("team")
         if "feed" in value:
             selectors.append("feed")
         if "scanner" in value:

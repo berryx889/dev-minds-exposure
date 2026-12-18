@@ -1285,6 +1285,11 @@ class ExposureService:
                 if target is not None or ("feed" in body and "scanner" in body):
                     fail(422, "validation_failed", "choose one token target")
                 target = "feed" if "feed" in body else "scanner"
+            elif target is None and "team_id" in body:
+                # The Stage 1-3 simulator names team-token rotation by its
+                # team_id; retain that wire contract while still rejecting an
+                # otherwise targetless token request below.
+                target = "team"
             if target not in {"team", "feed", "scanner"}:
                 fail(422, "validation_failed", "invalid token target")
             team_id = body.get("team_id")
