@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import copy
+import hmac
 import hashlib
 import json
 import os
+import secrets
 import re
 import tempfile
 import threading
@@ -135,9 +137,34 @@ class Store:
 
     def __init__(self, path: str):
         self.path = Path(path)
+        self.export_key_path = Path(str(self.path) + ".export-key")
         self.lock = threading.RLock()
+        self.export_key = self._load_export_key()
         self.state = self.empty_state()
         self.load()
+
+    def _load_export_key(self) -> bytes:
+        """Keep export provenance in a private, restart-durable sidecar."""
+        self.export_key_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            value = self.export_key_path.read_bytes()
+            if len(value) == 32:
+                return value
+        except OSError:
+            pass
+        value = secrets.token_bytes(32)
+        fd, temporary = tempfile.mkstemp(prefix=".exposure-key-", dir=str(self.export_key_path.parent))
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(value)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.chmod(temporary, 0o600)
+            os.replace(temporary, self.export_key_path)
+        finally:
+            if os.path.exists(temporary):
+                os.unlink(temporary)
+        return value
 
     @staticmethod
     def empty_state() -> dict[str, Any]:
@@ -198,6 +225,10 @@ class Store:
         finally:
             if os.path.exists(tmp):
                 os.unlink(tmp)
+
+    def export_signature(self, state: dict[str, Any]) -> str:
+        encoded = json.dumps(state, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()
+        return hmac.new(self.export_key, encoded, hashlib.sha256).hexdigest()
 
 
 class ExposureService:
@@ -289,7 +320,7 @@ class ExposureService:
         return path
 
     def validate_contract(self, method: str, path: str, headers: dict[str, str],
-                          raw_body: bytes | None, query: dict[str, Any]) -> None:
+                          raw_body: bytes | None, query: str | None) -> contract.Request:
         def token_lookup(raw_token: str) -> contract.Principal | None:
             caller = self.store.state["tokens"].get(raw_token)
             if caller is None:
@@ -323,7 +354,7 @@ class ExposureService:
         # refusal must itself be persisted for an idempotent retry. Contract
         # validation still performs all syntax, auth, permission, path, semantic,
         # query, and key checks before that state-dependent step.
-        contract.validate_request(
+        return contract.validate_request(
             method, path, headers, body=raw_body if method == "POST" else None,
             query=query, hooks=contract.ContractHooks(
                 token_lookup=token_lookup,
@@ -405,13 +436,18 @@ class ExposureService:
         with self.store.lock:
             state = jsonable_state(self.store.state)
             return {"format": "exposure-stage-1", "version": 1, "state": state,
-                    "checksum": state_checksum(state)}
+                    "checksum": state_checksum(state),
+                    "signature": self.store.export_signature(state)}
 
     def import_state(self, body: dict[str, Any]) -> tuple[int, Any]:
-        if (set(body) != {"format", "version", "state", "checksum"} or
+        if (set(body) != {"format", "version", "state", "checksum", "signature"} or
                 body.get("format") != "exposure-stage-1" or body.get("version") != 1 or
                 not isinstance(body.get("state"), dict) or
                 body.get("checksum") != state_checksum(body["state"])):
+            fail(422, "validation_failed", "invalid export document")
+        if (set(body) != {"format", "version", "state", "checksum", "signature"} or
+                not isinstance(body.get("signature"), str) or
+                not hmac.compare_digest(body["signature"], self.store.export_signature(body["state"]))):
             fail(422, "validation_failed", "invalid export document")
         candidate = body["state"]
         required = set(self.store.empty_state())
@@ -835,7 +871,7 @@ class Handler(BaseHTTPRequestHandler):
         if raw:
             self.wfile.write(raw)
 
-    def _request(self) -> tuple[str, dict[str, list[str]], dict[str, str], bytes, str | None]:
+    def _request(self) -> tuple[str, str, dict[str, str], bytes, str | None]:
         split = urlsplit(self.path)
         headers = {k.lower(): v for k, v in self.headers.items()}
         token = None
@@ -847,18 +883,17 @@ class Handler(BaseHTTPRequestHandler):
                 token = ""
         length = int(headers.get("content-length", "0"))
         raw = self.rfile.read(length) if length else b""
-        try:
-            query = contract_parse_query(split.query)
-        except Exception:
-            fail(422, "validation_failed", "invalid query string")
-        return split.path, query, headers, raw, token
+        # Keep the raw query until contract validation has authenticated and
+        # checked path ids.  Duplicate/invalid query syntax must not outrank
+        # 401/403/404 on the same request.
+        return split.path, split.query, headers, raw, token
 
     def do_GET(self) -> None:
         try:
-            path, query, _, _, token = self._request()
+            path, raw_query, _, _, token = self._request()
             with self.service.store.lock:
-                self.service.validate_contract("GET", path, self.headers_as_dict(), None, query)
-                status, body = self.service.handle_get(path, query, token)
+                request = self.service.validate_contract("GET", path, self.headers_as_dict(), None, raw_query)
+                status, body = self.service.handle_get(path, request.query, token)
             self._send(status, body)
         except contract.IdempotencyReplay as replay:
             self._send(replay.status, replay.body)
@@ -872,9 +907,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         try:
-            path, query, headers, raw, token = self._request()
+            path, raw_query, headers, raw, token = self._request()
             with self.service.store.lock:
-                self.service.validate_contract("POST", path, headers, raw, query)
+                self.service.validate_contract("POST", path, headers, raw, raw_query)
                 body = self.service.parse_body(raw)
                 status, result = self.service.handle_post(path, body, headers, token)
             self._send(status, result)
