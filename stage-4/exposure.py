@@ -1012,13 +1012,20 @@ def _release_table(releases: Mapping[Any, Any] | Iterable[Any], yanked: Any = No
     return {key: tuple(sorted(values, key=cmp_to_key(compare))) for key, values in grouped.items()}
 
 
-def _release_for(item: Any, table: Mapping[PackageKey, tuple[ReleaseCandidate, ...]]) -> ReleaseCandidate | None:
+def _release_for(item: Any, table: Mapping[PackageKey, tuple[ReleaseCandidate, ...]], cache: dict[tuple[PackageKey, str], ReleaseCandidate | None] | None = None) -> ReleaseCandidate | None:
     eco, package = _record_package_key(item)
     version = _field(item, "version")
+    cache_key = ((eco, package), str(version))
+    if cache is not None and cache_key in cache:
+        return cache[cache_key]
+    result = None
     for candidate in table.get((eco, package), ()):
         if candidate.version == version or equivalent_versions(candidate.parsed, version, eco):
-            return candidate
-    return None
+            result = candidate
+            break
+    if cache is not None:
+        cache[cache_key] = result
+    return result
 
 
 def dependency_graph(deployment: Any, releases: Mapping[Any, Any] | Iterable[Any]) -> dict[PackageKey, tuple[PackageKey, ...]]:
@@ -1196,7 +1203,7 @@ class PlanUpgrade:
         return {"deployment_id": self.deployment_id, "ecosystem": self.ecosystem, "package": self.package, "version": self.version}
 
 
-def _changed_requirements_hold(deployment: Any, upgrades: Iterable[PlanUpgrade], releases: Mapping[Any, Any] | Iterable[Any]) -> bool:
+def _changed_requirements_hold(deployment: Any, upgrades: Iterable[PlanUpgrade], releases: Mapping[Any, Any] | Iterable[Any], release_cache: dict[tuple[PackageKey, str], ReleaseCandidate | None] | None = None) -> bool:
     """Check only requirements touched by a simultaneous upgrade set.
 
     Stage 3 constrains requirements of upgraded packages and requirements on an
@@ -1218,7 +1225,7 @@ def _changed_requirements_hold(deployment: Any, upgrades: Iterable[PlanUpgrade],
         table = _release_table(releases)
     installed = _resulting_packages(deployment, upgrades)
     for key, item in installed.items():
-        candidate = _release_for(item, table)
+        candidate = _release_for(item, table, release_cache)
         if candidate is None:
             continue
         for requirement in candidate.requires:
@@ -1233,6 +1240,11 @@ def _changed_requirements_hold(deployment: Any, upgrades: Iterable[PlanUpgrade],
 
 def upgrade_set_allowed(deployment: Any, upgrades: Iterable[PlanUpgrade], releases: Mapping[Any, Any] | Iterable[Any]) -> bool:
     """Validate one simultaneous set under the Stage 3 dependency rule."""
+    return _upgrade_set_allowed_with_table(deployment, upgrades, _release_table(releases))
+
+
+def _upgrade_set_allowed_with_table(deployment: Any, upgrades: Iterable[PlanUpgrade], table: Mapping[PackageKey, tuple[ReleaseCandidate, ...]], release_cache: dict[tuple[PackageKey, str], ReleaseCandidate | None] | None = None) -> bool:
+    """Validate a set using an already-normalized release table."""
     upgrades = tuple(upgrades)
     installed = _package_records(deployment)
     seen: set[PackageKey] = set()
@@ -1244,7 +1256,7 @@ def upgrade_set_allowed(deployment: Any, upgrades: Iterable[PlanUpgrade], releas
         current = _package_version(installed[key], key[0])
         if compare_versions(upgrade.version, current, key[0]) <= 0:
             return False
-    return _changed_requirements_hold(deployment, upgrades, releases)
+    return _changed_requirements_hold(deployment, upgrades, table, release_cache)
 
 
 def _release_candidates_for(key: PackageKey, current: str, table: Mapping[PackageKey, tuple[ReleaseCandidate, ...]], predicate: Any = None) -> Iterable[ReleaseCandidate]:
@@ -1255,7 +1267,7 @@ def _release_candidates_for(key: PackageKey, current: str, table: Mapping[Packag
             yield candidate
 
 
-def _dependency_closure(deployment: Any, initial: Iterable[PlanUpgrade], table: Mapping[PackageKey, tuple[ReleaseCandidate, ...]]) -> tuple[PlanUpgrade, ...] | None:
+def _dependency_closure(deployment: Any, initial: Iterable[PlanUpgrade], table: Mapping[PackageKey, tuple[ReleaseCandidate, ...]], release_cache: dict[tuple[PackageKey, str], ReleaseCandidate | None] | None = None) -> tuple[PlanUpgrade, ...] | None:
     """Greedily add the oldest installed-package upgrades needed by a set."""
     installed = _package_records(deployment)
     result: dict[PackageKey, PlanUpgrade] = {(u.ecosystem, u.package): u for u in initial}
@@ -1266,7 +1278,7 @@ def _dependency_closure(deployment: Any, initial: Iterable[PlanUpgrade], table: 
         effective = _resulting_packages(deployment, result.values())
         candidates: dict[PackageKey, ReleaseCandidate] = {}
         for key, item in effective.items():
-            selected = _release_for(item, table)
+            selected = _release_for(item, table, release_cache)
             if selected is not None:
                 candidates[key] = selected
         # Requirements of every selected release must hold.
@@ -1310,7 +1322,7 @@ def _dependency_closure(deployment: Any, initial: Iterable[PlanUpgrade], table: 
         # Requirements on an upgraded package may force a requiring package up.
         effective = _resulting_packages(deployment, result.values())
         for requiring_key, item in tuple(effective.items()):
-            release = _release_for(item, table)
+            release = _release_for(item, table, release_cache)
             if release is None:
                 continue
             bad_requirements = [req for req in release.requires if (req.ecosystem, req.package) in result and not req.range.contains(_field(effective[(req.ecosystem, req.package)], "version"))]
@@ -1335,15 +1347,13 @@ def _dependency_closure(deployment: Any, initial: Iterable[PlanUpgrade], table: 
         if not changed:
             break
     output = tuple(sorted(result.values(), key=lambda u: (u.deployment_id, u.ecosystem, u.package, u.version)))
-    if not _changed_requirements_hold(deployment, output, table):
+    if not _changed_requirements_hold(deployment, output, table, release_cache):
         return None
     return output
 
 
-def allowed_upgrade_sets_for_exposure(exposure: Exposure | Mapping[str, Any], deployment: Any, advisory: Any, releases: Mapping[Any, Any] | Iterable[Any], existing: Iterable[PlanUpgrade] = (), *, yanked: Any = None) -> tuple[tuple[PlanUpgrade, ...], ...]:
-    """Return dependency-safe sets, oldest closing targets first."""
+def _allowed_upgrade_sets_for_exposure_table(exposure: Exposure | Mapping[str, Any], deployment: Any, advisory: Any, table: Mapping[PackageKey, tuple[ReleaseCandidate, ...]], existing: Iterable[PlanUpgrade] = (), release_cache: dict[tuple[PackageKey, str], ReleaseCandidate | None] | None = None) -> tuple[tuple[PlanUpgrade, ...], ...]:
     item = _exposure_from(exposure)
-    table = _release_table(releases, yanked)
     installed = _package_records(deployment)
     key = (item.ecosystem, item.package)
     package = installed.get(key)
@@ -1356,10 +1366,21 @@ def allowed_upgrade_sets_for_exposure(exposure: Exposure | Mapping[str, Any], de
         if candidate.yanked or compare_versions(candidate.parsed, current, item.ecosystem) <= 0 or any(r.contains(candidate.parsed) for r in ranges):
             continue
         target = PlanUpgrade(_field(deployment, "deployment_id"), item.package, candidate.version, item.advisory_id, item.ecosystem)
-        closure = _dependency_closure(deployment, tuple(existing) + (target,), table)
-        if closure is not None and upgrade_set_allowed(deployment, closure, releases):
+        closure = _dependency_closure(deployment, tuple(existing) + (target,), table, release_cache)
+        # _dependency_closure already validates the complete changed-requirement
+        # boundary.  Its result is built from unique, strictly newer candidates,
+        # so re-running upgrade_set_allowed here only repeats the full closure
+        # scan for every candidate.
+        if closure is not None:
             sets.append(closure)
     return tuple(sets)
+
+
+def allowed_upgrade_sets_for_exposure(exposure: Exposure | Mapping[str, Any], deployment: Any, advisory: Any, releases: Mapping[Any, Any] | Iterable[Any], existing: Iterable[PlanUpgrade] = (), *, yanked: Any = None) -> tuple[tuple[PlanUpgrade, ...], ...]:
+    """Return dependency-safe sets, oldest closing targets first."""
+    return _allowed_upgrade_sets_for_exposure_table(
+        exposure, deployment, advisory, _release_table(releases, yanked), existing
+    )
 
 
 def allowed_upgrade_set_for_exposure(exposure: Exposure | Mapping[str, Any], deployment: Any, advisory: Any, releases: Mapping[Any, Any] | Iterable[Any], existing: Iterable[PlanUpgrade] = (), *, yanked: Any = None) -> tuple[PlanUpgrade, ...] | None:
@@ -1395,7 +1416,17 @@ def build_plan(slots: int, exposures: Mapping[Any, Any] | Iterable[Any], deploym
     used_pairs: set[tuple[str, str, str]] = set()
     used_slots: set[tuple[Any, ...]] = set()
     exposure_map = {(item.deployment_id, item.advisory_id): item for item in _exposure_items(exposures)}
+    table = _release_table(releases, yanked)
+    set_cache: dict[tuple[Any, ...], tuple[tuple[PlanUpgrade, ...], ...]] = {}
+    release_cache: dict[tuple[PackageKey, str], ReleaseCandidate | None] = {}
     ranked = rank_plan_candidates(exposures, deployments, advisories, releases, day, yanked=yanked, frozen=frozen, acceptances=acceptances)
+
+    def allowed_sets(exposure: Exposure, deployment: Any, advisory: Any, existing: Iterable[PlanUpgrade]) -> tuple[tuple[PlanUpgrade, ...], ...]:
+        existing_key = tuple(sorted((item.ecosystem, item.package, item.version) for item in existing))
+        key = (exposure.deployment_id, exposure.advisory_id, existing_key)
+        if key not in set_cache:
+            set_cache[key] = _allowed_upgrade_sets_for_exposure_table(exposure, deployment, advisory, table, existing, release_cache)
+        return set_cache[key]
 
     def try_add(candidate: PlanUpgrade, sets: Iterable[tuple[PlanUpgrade, ...]]) -> bool:
         for complete in sets:
@@ -1443,7 +1474,7 @@ def build_plan(slots: int, exposures: Mapping[Any, Any] | Iterable[Any], deploym
             if exposure is None or advisory is None or deployment is None:
                 continue
             existing = [upgrade for upgrade in selected if upgrade.deployment_id == candidate.deployment_id]
-            sets = allowed_upgrade_sets_for_exposure(exposure, deployment, advisory, releases, existing, yanked=yanked)
+            sets = allowed_sets(exposure, deployment, advisory, existing)
             if try_add(candidate, sets):
                 added_this_round = True
                 break
@@ -1460,7 +1491,7 @@ def build_plan(slots: int, exposures: Mapping[Any, Any] | Iterable[Any], deploym
             if exposure is None or advisory is None or deployment is None:
                 continue
             existing = [upgrade for upgrade in selected if upgrade.deployment_id == candidate.deployment_id]
-            for complete in allowed_upgrade_sets_for_exposure(exposure, deployment, advisory, releases, existing, yanked=yanked):
+            for complete in allowed_sets(exposure, deployment, advisory, existing):
                 additions = [upgrade for upgrade in complete if (upgrade.deployment_id, upgrade.ecosystem, upgrade.package) not in used_pairs]
                 if not additions:
                     continue
