@@ -1,0 +1,15 @@
+{
+  "workspace": "/private/tmp/Foundry-run2.JyV9PDIC",
+  "sessions": 5,
+  "models": {
+    "gpt-5.6-luna": {
+      "input": 6061692,
+      "cache_write": 0,
+      "cache_read": 380358378,
+      "output": 1180006,
+      "first": "2026-12-17T23:16:18.153Z",
+      "last": "2026-12-18T18:01:11.547Z",
+      "sessions": 5
+    }
+  }
+}
